@@ -6,6 +6,7 @@ dkms.zsh-completion
 dkms_framework.conf
 dkms_autoinstaller
 dkms.service
+macros.dkms
 dkms_common.postinst
 debian_kernel_install.d
 debian_kernel_postinst.d

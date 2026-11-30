@@ -1,0 +1,44 @@
+# Scriptlets for DKMS module packages:
+#
+# %post
+# %dkms_post -m module [-v version]
+#
+# %preun
+# %dkms_preun -m module [-v version]
+#
+# -m can be omitted if %{dkms_name} is defined, the version defaults to %{version}.
+
+%dkms_post(m:v:) \
+_dkms_m=%{-m*}%{!-m:%{?dkms_name}%{!?dkms_name:%{error:dkms_post: pass -m <module> or define %%{dkms_name}}}} \
+_dkms_v=%{-v*}%{!-v:%{version}} \
+# Packages without these macros remove the same version when upgraded, unless \
+# a lock from "dkms add --rpm_safe_upgrade" exists: \
+_dkms_lock= \
+if [ $1 -gt 1 ] && [ -n "$(dkms status -m "$_dkms_m" -v "$_dkms_v" 2>/dev/null)" ]; then \
+    _dkms_lock=1 \
+fi \
+# Remove the version being upgraded from, the old package is erased later: \
+for _dkms_o in $(dkms status -m "$_dkms_m" 2>/dev/null | cut -d/ -f2 | cut -d, -f1 | cut -d: -f1 | sort -u); do \
+    [ "$_dkms_o" = "$_dkms_v" ] || dkms remove -m "$_dkms_m" -v "$_dkms_o" --all -q || : \
+done \
+@LIBDIR@/common.postinst "$_dkms_m" "$_dkms_v" "" "" $([ $1 -gt 1 ] && echo upgrade) || : \
+if [ -n "$_dkms_lock" ]; then \
+    dkms add -m "$_dkms_m" -v "$_dkms_v" -q --rpm_safe_upgrade >/dev/null 2>&1 || : \
+fi \
+%{nil}
+
+%dkms_preun(m:v:) \
+_dkms_m=%{-m*}%{!-m:%{?dkms_name}%{!?dkms_name:%{error:dkms_preun: pass -m <module> or define %%{dkms_name}}}} \
+_dkms_v=%{-v*}%{!-v:%{version}} \
+if [ $1 -eq 0 ]; then \
+    dkms remove -m "$_dkms_m" -v "$_dkms_v" -q --all || : \
+else \
+    # Drop the lock taken by the new package for the same version, the lock \
+    # file name contains the PID of the RPM process: \
+    for _dkms_l in "${TMPDIR:-/tmp}"/dkms_rpm_safe_upgrade_lock.$PPID.*; do \
+        if [ "$(head -n 1 "$_dkms_l" 2>/dev/null)" = "$_dkms_m-$_dkms_v" ]; then \
+            rm -f "$_dkms_l" \
+        fi \
+    done \
+fi \
+%{nil}
