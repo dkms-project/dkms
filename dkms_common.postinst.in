@@ -190,9 +190,9 @@ esac
 # Here we look for the most recent kernel so that we can
 # build the module for it (in addition to doing it for the
 # current kernel).
-NEWEST_KERNEL=$(get_newest_kernel)
-
 if [ -z "$autoinstall_all_kernels" ]; then
+    NEWEST_KERNEL=$(get_newest_kernel)
+
     # If the current kernel is installed on the system or chroot
     if [ "$(_is_kernel_name_correct "$CURRENT_KERNEL")" = "yes" ]; then
         if [ -n "$NEWEST_KERNEL" ] && [ "${CURRENT_KERNEL}" != "${NEWEST_KERNEL}" ]; then
