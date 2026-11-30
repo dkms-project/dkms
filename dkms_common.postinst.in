@@ -229,6 +229,7 @@ fi
 
 exit_code=0
 failed_kernels=""
+install_kernels=""
 for KERNEL in $KERNELS; do
     echo ""
     if [ "$(echo "$KERNEL" | grep -c "BOOT")" -gt 0 ]; then
@@ -274,9 +275,15 @@ for KERNEL in $KERNELS; do
 
     # if the module is built (either pre-built or just now), install it
     if [ "$(echo "$dkms_status" | grep -c ": built")" -ne 0 ]; then
-        dkms install -m "$NAME" -v "$VERSION" -k "$KERNEL" ${ARCH:+-a "$ARCH"}
+        install_kernels="$install_kernels -k $KERNEL"
     fi
 done
+
+# Install for all kernels at once, so post_transaction runs only once
+if [ -n "$install_kernels" ]; then
+    # shellcheck disable=SC2086
+    dkms install -m "$NAME" -v "$VERSION" $install_kernels ${ARCH:+-a "$ARCH"} || exit_code=$?
+fi
 
 [ -n "$failed_kernels" ] && echo "Builds for the following kernel(s) failed:$failed_kernels"
 
