@@ -18,3 +18,4 @@ jobs:
             dkms.8.in
             dkms.service.in
             dkms_framework.conf.in
+            macros.dkms.in

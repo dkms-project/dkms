@@ -13,6 +13,7 @@ MODDIR = /lib/modules
 KCONF = /etc/kernel
 KINSTALL = /usr/lib/kernel/install.d
 SYSTEMD = /usr/lib/systemd/system
+RPMMACROS = /usr/lib/rpm/macros.d
 
 #Define the top-level build directory
 BUILDDIR := $(shell pwd)
@@ -38,6 +39,7 @@ GENERATED= \
 	dkms_common.postinst \
 	dkms_framework.conf \
 	dkms.service \
+	macros.dkms \
 	debian_kernel_install.d \
 	debian_kernel_postinst.d \
 	debian_kernel_preinst.d \
@@ -70,10 +72,12 @@ endif
 install-redhat: install
 ifneq (,$(DESTDIR))
 	$(if $(filter $(DESTDIR)%,$(SYSTEMD)),$(error Using a DESTDIR as prefix for SYSTEMD is no longer supported))
+	$(if $(filter $(DESTDIR)%,$(RPMMACROS)),$(error Using a DESTDIR as prefix for RPMMACROS is no longer supported))
 endif
 	install -D -m 0644 dkms.service $(DESTDIR)$(SYSTEMD)/dkms.service
 	install -D -m 0755 redhat_kernel_install.d $(DESTDIR)$(KINSTALL)/40-dkms.install
 	install -D -m 0755 dkms_common.postinst $(DESTDIR)$(LIBDIR)/common.postinst
+	install -D -m 0644 macros.dkms $(DESTDIR)$(RPMMACROS)/macros.dkms
 
 install-debian: install
 	$(if $(strip $(SHAREDIR)),$(error Setting SHAREDIR is not supported))
@@ -106,6 +110,7 @@ uninstall:
 	$(RM) $(DESTDIR)$(SYSTEMD)/dkms.service
 	$(RM) $(DESTDIR)$(KINSTALL)/40-dkms.install
 	$(RM) $(DESTDIR)$(LIBDIR)/common.postinst
+	$(RM) $(DESTDIR)$(RPMMACROS)/macros.dkms
 	$(RM) $(DESTDIR)$(LIBDIR)/dkms_autoinstaller
 	$(RM) $(DESTDIR)/usr/share/apport/package-hooks/dkms_packages.py
 	$(RM) $(DESTDIR)$(KCONF)/postinst.d/dkms
