@@ -116,6 +116,7 @@ if [ -f /etc/dkms/no-autoinstall ]; then
 fi
 
 continue_on_error="true"
+autoinstall_all_kernels="yes"
 
 # read framework configuration options
 for fwcf in /etc/dkms/framework.conf /etc/dkms/framework.conf.d/*.conf ; do
