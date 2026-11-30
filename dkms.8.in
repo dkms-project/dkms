@@ -982,7 +982,7 @@ and
 options.
 .TP
 .B autoinstall_all_kernels
-Used by the common postinst for DKMS modules. It controls if the build should be done for all installed kernels or only for the current and latest installed kernel. It has no command
+Used by the common postinst for DKMS modules. It controls if the build should be done for all installed kernels (the default) or only for the current and latest installed kernel. It has no command
 line equivalent.
 .TP
 .B sign_file

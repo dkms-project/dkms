@@ -24,8 +24,8 @@
 # symlink_modules=""
 
 # Automatic installation and upgrade for all installed kernels if set to a
-# non-null value:
-# autoinstall_all_kernels=""
+# non-null value, otherwise only for the current and newest installed kernel:
+# autoinstall_all_kernels="yes"
 
 # Location of the sign-file kernel binary. $kernelver can be used in path to
 # represent the target kernel version. (default: depends on distribution):
