@@ -187,4 +187,6 @@ For maximum compatibility, DKMS generates the MOK certificate with a *2048 bit R
 
 Once DKMS is installed, you can reference its man page for further information on different DKMS options and also to understand the formatting of a module's `dkms.conf` configuration file.
 
+To package a DKMS module for a distribution, see [PACKAGING.md](PACKAGING.md).
+
 The DKMS project is located at: https://github.com/dkms-project/dkms
