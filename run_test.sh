@@ -198,6 +198,8 @@ generalize_expected_output() {
     # On Red Hat and SUSE based distributions, weak-modules is executed. Drop it from the output, to be more generic
     sed -i '/^Adding linked weak modules.*$/d' "${output_log}"
     sed -i '/^Removing linked weak modules.*$/d' "${output_log}"
+    # depmod reports the symbols of the dependency missing in the forced build only when System.map is available
+    sed -i '/^depmod: WARNING: .* needs unknown symbol dkms_test_exported_function$/d' "${output_log}"
     # Signing related output. Drop it from the output, to be more generic
     if (( NO_SIGNING_TOOL == 0 )); then
         sed -i '/^EFI variables are not supported on this system/d' "${output_log}"
@@ -1809,7 +1811,8 @@ dkms_dependencies_test/1.0: added
 EOF
 
 echo 'Building the test module with unsatisfied dependencies by force'
-run_with_expected_output dkms build -k "${KERNEL_VER}" -m dkms_dependencies_test -v 1.0 --force << EOF
+# The module uses a symbol exported by the missing dependency
+KBUILD_MODPOST_WARN=1 run_with_expected_output dkms build -k "${KERNEL_VER}" -m dkms_dependencies_test -v 1.0 --force << EOF
 ${SIGNING_PROLOGUE}
 Warning: Trying to build module dkms_dependencies_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}) despite of missing BUILD_DEPENDS: dkms_test.
 Building module(s)... done.${SIGNING_MESSAGE_dependencies}
