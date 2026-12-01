@@ -177,7 +177,8 @@ invoke_command()
 
     if [[ $cmd_mode == background && ! $verbose && $package_name != dkms*_test ]]; then
         while true ; do
-            sleep 3
+            # sleep survives the kill of the loop, keep it off the caller's output
+            sleep 3 &>/dev/null
             echo -n "."
         done &
         progresspid=$!
