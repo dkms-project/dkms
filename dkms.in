@@ -1568,6 +1568,16 @@ do_build()
         fi
     fi
 
+    # Pass the symbols exported by the BUILD_DEPENDS modules to modpost
+    local bd_symvers extra_symbols=
+    for bd in "${BUILD_DEPENDS[@]}"; do
+        bd_symvers="$dkms_tree/$bd/kernel-$kernelver-$arch/module/Module.symvers"
+        [[ -s $bd_symvers ]] && extra_symbols="$extra_symbols $bd_symvers"
+    done
+    if [[ $extra_symbols ]]; then
+        local -x KBUILD_EXTRA_SYMBOLS="${KBUILD_EXTRA_SYMBOLS:+$KBUILD_EXTRA_SYMBOLS }${extra_symbols# }"
+    fi
+
     # Set up temporary build directory for build
     rm -rf "${build_dir:?}"
     CP -a "$source_dir/" "$build_dir"
@@ -1628,8 +1638,15 @@ do_build()
 
     # Save a copy of the new module
     mkdir -p "$tmp_base_dir/module"
-    if [[ -f "$build_dir/Module.symvers" ]] ; then
-        CP -f "$build_dir/Module.symvers" "$tmp_base_dir/module/Module.symvers"
+    # Modules built in subdirectories have their own Module.symvers
+    local symvers symvers_files=()
+    [[ -f "$build_dir/Module.symvers" ]] && symvers_files+=("$build_dir/Module.symvers")
+    for ((count=0; count < num_modules; count++)); do
+        symvers="$build_dir/${built_module_location[$count]}Module.symvers"
+        [[ ${built_module_location[$count]} && -f $symvers ]] && symvers_files+=("$symvers")
+    done
+    if (( ${#symvers_files[@]} )); then
+        sort -u "${symvers_files[@]}" > "$tmp_base_dir/module/Module.symvers"
     fi
     for ((count=0; count < num_modules; count++)); do
         # Skip modules that are excluded due to BUILD_EXCLUSIVE restrictions

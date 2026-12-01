@@ -757,6 +757,12 @@ architecture in the dependency. A missing dependency requires the parameter
 .OP --force
 to still attempt the build of the module.
 
+The symbols exported by the dependencies are passed to the build of the module through the
+.B KBUILD_EXTRA_SYMBOLS
+environment variable, which points to the
+.B Module.symvers
+files saved by dkms when the dependencies were built.
+
 When invoked through
 .B autoinstall ,
 unresolved dependencies are handled differently depending on whether they are
