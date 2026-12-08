@@ -4879,7 +4879,7 @@ EOF
 echo ' Creating fake builds for kernels' "${TARBALL_FAKE_KERNELS[@]}"
 for k in "${TARBALL_FAKE_KERNELS[@]}"; do
     mkdir -p "/var/lib/dkms/dkms_test/1.0/${k}"
-    cp -r "/var/lib/dkms/dkms_test/1.0/${KERNEL_VER}/${KERNEL_ARCH}" "/var/lib/dkms/dkms_test/1.0/${k}/"
+    cp -R "/var/lib/dkms/dkms_test/1.0/${KERNEL_VER}/${KERNEL_ARCH}" "/var/lib/dkms/dkms_test/1.0/${k}/"
 done
 for k in "${TARBALL_KERNELS[@]}"; do
     echo "${k}" > "/var/lib/dkms/dkms_test/1.0/${k}/${KERNEL_ARCH}/tarball_marker"
