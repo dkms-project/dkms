@@ -32,7 +32,6 @@ jobs:
           - {name: "debian", tag: "12"}
           - {name: "fedora", tag: "45", url: "registry.fedoraproject.org/"}
           - {name: "fedora", tag: "44", url: "registry.fedoraproject.org/"}
-          - {name: "fedora", tag: "43", url: "registry.fedoraproject.org/"}
           - {name: "gentoo/stage3", tag: "latest"}
           - {name: "opensuse/tumbleweed", tag: "latest", variant: "-default", url: "registry.opensuse.org/"}
           - {name: "opensuse/leap", tag: "16.1", variant: "-default", url: "registry.opensuse.org/"}
