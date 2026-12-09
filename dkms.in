@@ -938,9 +938,7 @@ read_conf() {
 # add/build/install but not uninstall/unbuild/remove of bad modules.
 read_conf_strict()
 {
-    show_deprecation_warnings=1
-    read_conf "$@" || return $?
-    show_deprecation_warnings=0
+    show_deprecation_warnings=1 read_conf "$@" || return $?
 
     local index
     local names
