@@ -595,6 +595,18 @@ safe_source() {
     (( ${#OBSOLETE_BY[@]} )) && deprecated "OBSOLETE_BY ($to_source_file): use BUILD_EXCLUSIVE_KERNEL_MAX instead"
 }
 
+conf_path() {
+    local read_conf_file
+    read_conf_file="$dkms_tree/$module/$module_version/source/dkms.conf"
+
+    # Find which conf file to check
+    [[ $conf ]] && read_conf_file="$conf"
+    [[ $1 ]] && read_conf_file="$1"
+
+    echo "$read_conf_file"
+}
+
+
 # Source a dkms.conf file and perform appropriate postprocessing on it.
 # Do our best to not repeatedly source the same .conf file -- this can happen
 # when chaining module installation functions or autoinstalling.
@@ -606,7 +618,7 @@ read_conf() {
     local return_value
     local read_conf_file
     return_value=0
-    read_conf_file="$dkms_tree/$module/$module_version/source/dkms.conf"
+    read_conf_file=$(conf_path "$3")
 
     # Set variables supported in dkms.conf files (eg. $kernelver)
     local kernelver
@@ -615,10 +627,6 @@ read_conf() {
     arch="$2"
     set_kernel_source_dir_and_kconfig "$1"
 
-
-    # Find which conf file to check
-    [[ $conf ]] && read_conf_file="$conf"
-    [[ $3 ]] && read_conf_file="$3"
 
     [[ -r $read_conf_file ]] || die 4 "Could not locate dkms.conf file." \
     "File: $read_conf_file does not exist."
@@ -1138,13 +1146,13 @@ check_module_args() {
 read_conf_or_die() {
     read_conf "$@" && return
     die 8 "Bad conf file."\
-        "File: ${3:-$conf} does not represent a valid dkms.conf file."
+        "File: $(conf_path "$3") does not represent a valid dkms.conf file."
 }
 
 read_conf_strict_or_die() {
     read_conf_strict "$@" && return
     die 8 "Bad conf file."\
-        "File: ${3:-$conf} does not represent a valid dkms.conf file."
+        "File: $(conf_path "$3") does not represent a valid dkms.conf file."
 }
 
 run_build_script() {
