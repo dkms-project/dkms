@@ -3323,10 +3323,6 @@ check_dependencies_updated() {
 
     local deps_updated=0
 
-    # Read the module's configuration
-    set_module_suffix "$3"
-    read_conf_strict_or_die "$3" "$4"
-
     # Check each dependency
     for bd in "${BUILD_DEPENDS[@]}"; do
         # Get the latest version of the dependency
@@ -3376,10 +3372,16 @@ check_and_rebuild_dependent_modules() {
         [[ "$k" = "$1" && "$a" = "$2" ]] || continue
 
         # Read module's configuration by passing module and version of the dependent module)
-        module=$m module_version=$v read_conf_or_die "$1" "$2"
+        # Skip candidate configurations that fail validation.
+        module=$m module_version=$v read_conf "$1" "$2" || continue
 
         # Skip if no BUILD_DEPENDS, BUILD_DEPENDS_REBUILD is not set or --force is passed
         [[ ${#BUILD_DEPENDS[@]} -eq 0 ]] || [[ -z $BUILD_DEPENDS_REBUILD ]] || [[ $force ]] && continue
+
+        if ! module=$m module_version=$v read_conf_strict "$1" "$2"; then
+            warn "Skipping $m/$v: invalid configuration in $(module=$m module_version=$v conf_path)"
+            continue
+        fi
 
         # Check if dependencies have been updated
         if ! check_dependencies_updated "$m" "$v" "$1" "$2"; then

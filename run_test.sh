@@ -32,6 +32,7 @@ TEST_MODULES=(
     "dkms_test"
     "dkms_dependencies_test"
     "dkms_dependencies_rebuild_test"
+    "dkms_invalid_scan_test"
     "dkms_circular_dependencies_test"
     "dkms_replace_test"
     "dkms_noautoinstall_test"
@@ -2117,12 +2118,22 @@ run_status_with_expected_output 'dkms_dependencies_rebuild_test' << EOF
 dkms_dependencies_rebuild_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
 EOF
 
-echo 'Building and installing the updated prerequisite test module and trigger rebuild of the dependent module'
+echo 'Installing the updated prerequisite and rebuilding its dependent despite an unrelated invalid config'
+# Register an unrelated built entry with an empty config so the dependency scan reads it.
+invalid_scan_entry=/var/lib/dkms/dkms_invalid_scan_test/1.0
+invalid_scan_build="$invalid_scan_entry/${KERNEL_VER}/${KERNEL_ARCH}/module"
+mkdir -p "$invalid_scan_build"
+invalid_scan_source="$(pwd -P)/test/dkms_conf_test_empty"
+ln -s "$invalid_scan_source" "$invalid_scan_entry/source"
+
 run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_test -v 2.0 << EOF
 ${SIGNING_PROLOGUE}
 Building module(s)... done.${SIGNING_MESSAGE_updated_dependency}
 Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
 Running depmod... done.
+dkms.conf: Error! No 'PACKAGE_NAME' directive specified.
+dkms.conf: Error! No 'PACKAGE_VERSION' directive specified.
+Errors were encountered when processing ${invalid_scan_source}/dkms.conf
 
 Rebuilding module dkms_dependencies_rebuild_test/1.0 due to updated dependencies
 
@@ -2133,7 +2144,13 @@ Running depmod... done.
 Building module(s)... done.${SIGNING_MESSAGE_rebuild_dependencies}
 Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_dependencies_rebuild_test.ko${mod_compression_ext}
 Running depmod... done.
+dkms.conf: Error! No 'PACKAGE_NAME' directive specified.
+dkms.conf: Error! No 'PACKAGE_VERSION' directive specified.
+Errors were encountered when processing ${invalid_scan_source}/dkms.conf
 EOF
+unlink "$invalid_scan_entry/source"
+rmdir "$invalid_scan_build" "${invalid_scan_build%/module}" "$invalid_scan_entry/${KERNEL_VER}" \
+    "$invalid_scan_entry" "${invalid_scan_entry%/1.0}"
 run_status_with_expected_output 'dkms_test' << EOF
 dkms_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
 EOF
