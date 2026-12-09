@@ -634,6 +634,8 @@ read_conf() {
     [[ $last_mvka = $module/$module_version/$1/$2 && \
     $last_mvka_conf = $(readlink -f "$read_conf_file") ]] && return
 
+    last_mvka=''
+    last_mvka_conf=''
 
     # Clear variables and arrays
     for var in $dkms_conf_variables; do
