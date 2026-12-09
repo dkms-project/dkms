@@ -3249,6 +3249,41 @@ EOF
 
 # --------------------------------------------------------------------------
 
+echo 'Testing the reported config path when no explicit path is supplied'
+invalid_conf_tree="${tmpdir}/dkms-invalid-default"
+invalid_conf_registration="$invalid_conf_tree/dkms_conf_test/1.0"
+invalid_conf_path="$invalid_conf_registration/source/dkms.conf"
+invalid_conf_fixture="${abspwd}/test/dkms_conf_test_empty"
+mkdir -p "$invalid_conf_registration"
+ln -s "$invalid_conf_fixture" "$invalid_conf_registration/source"
+
+run_with_expected_error 8 dkms build --dkmstree "$invalid_conf_tree" \
+    -k "${KERNEL_VER}" -m dkms_conf_test -v 1.0 << EOF
+dkms.conf: Error! No 'PACKAGE_NAME' directive specified.
+dkms.conf: Error! No 'PACKAGE_VERSION' directive specified.
+Errors were encountered when processing ${invalid_conf_fixture}/dkms.conf
+
+Error! Bad conf file.
+File: ${invalid_conf_path} does not represent a valid dkms.conf file.
+EOF
+
+# Mark the test entry installed to exercise the non-strict uninstall read.
+invalid_conf_build="$invalid_conf_registration/${KERNEL_VER}/${KERNEL_ARCH}"
+mkdir -p "$invalid_conf_build/module"
+ln -s "$invalid_conf_build" "$invalid_conf_tree/dkms_conf_test/kernel-${KERNEL_VER}-${KERNEL_ARCH}"
+run_with_expected_error 8 dkms uninstall --dkmstree "$invalid_conf_tree" \
+    -k "${KERNEL_VER}" -m dkms_conf_test -v 1.0 << EOF
+Module dkms_conf_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+dkms.conf: Error! No 'PACKAGE_NAME' directive specified.
+dkms.conf: Error! No 'PACKAGE_VERSION' directive specified.
+Errors were encountered when processing ${invalid_conf_fixture}/dkms.conf
+
+Error! Bad conf file.
+File: ${invalid_conf_path} does not represent a valid dkms.conf file.
+EOF
+
+# --------------------------------------------------------------------------
+
 echo 'Testing dkms.conf defining zero modules'
 run_with_expected_output dkms add test/dkms_conf_test_zero_modules << EOF
 dkms.conf: Warning! Zero modules specified.
