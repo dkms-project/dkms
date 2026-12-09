@@ -3226,6 +3226,7 @@ echo 'Testing dkms add with empty dkms.conf (expected error)'
 run_with_expected_error 8 dkms add test/dkms_conf_test_empty << EOF
 dkms.conf: Error! No 'PACKAGE_NAME' directive specified.
 dkms.conf: Error! No 'PACKAGE_VERSION' directive specified.
+Errors were encountered when processing ${abspwd}/test/dkms_conf_test_empty/dkms.conf
 
 Error! Bad conf file.
 File: ${abspwd}/test/dkms_conf_test_empty/dkms.conf does not represent a valid dkms.conf file.
@@ -3240,6 +3241,7 @@ dkms.conf: Error! Directive 'DEST_MODULE_LOCATION' does not begin with
 dkms.conf: Error! 'BUILT_MODULE_NAME' directive ends in '.o' or '.ko' in record #1.
 dkms.conf: Error! No 'DEST_MODULE_LOCATION' directive specified for record #1.
 dkms.conf: Error! Unsupported AUTOINSTALL value 'maybe'
+Errors were encountered when processing ${abspwd}/test/dkms_conf_test_invalid/dkms.conf
 
 Error! Bad conf file.
 File: ${abspwd}/test/dkms_conf_test_invalid/dkms.conf does not represent a valid dkms.conf file.
@@ -3326,6 +3328,7 @@ dkms.conf: Error! No 'DEST_MODULE_LOCATION' directive specified for record #2.
 dkms.conf: Error! No 'BUILT_MODULE_NAME' directive specified for record #4.
 dkms.conf: Error! Directive 'DEST_MODULE_LOCATION' does not begin with
 '/kernel', '/updates', or '/extra' in record #4.
+Errors were encountered when processing ${abspwd}/test/dkms_conf_test_sparse_arrays/dkms.conf
 
 Error! Bad conf file.
 File: ${abspwd}/test/dkms_conf_test_sparse_arrays/dkms.conf does not represent a valid dkms.conf file.

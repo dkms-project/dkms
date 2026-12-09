@@ -920,6 +920,7 @@ read_conf() {
     check_yes_no_value "NO_WEAK_MODULES" "$NO_WEAK_MODULES"
 
     ((return_value == 0)) && last_mvka="$module/$module_version/$1/$2" && last_mvka_conf="$(readlink -f "$read_conf_file")"
+    ((return_value == 0)) || echo "Errors were encountered when processing $(readlink -f "$read_conf_file")" >&2
     return $return_value
 }
 
