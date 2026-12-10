@@ -1055,6 +1055,14 @@ if [[ $kernelver == *uek* ]]; then
 fi
 .fi
 .in
+
+When the directive is not set and the kernel was built by a
+.B gcc
+of another major version than the default one, DKMS enables the software collection
+.B gcc-toolset-<version>
+of the kernel's compiler by itself, if it is installed in
+.IR /opt/rh .
+Setting the directive to any non null-value disables this.
 .TP
 .B post_transaction
 If the directive is set to any non null-value, the content of the directive will be executed with any command that change the content of the kernel modules folder, that is
