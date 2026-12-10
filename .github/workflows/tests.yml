@@ -37,7 +37,7 @@ jobs:
           - {name: "opensuse/leap", tag: "16.1", variant: "-default", url: "registry.opensuse.org/"}
           - {name: "opensuse/leap", tag: "16.0", variant: "-default", url: "registry.opensuse.org/"}
           - {name: "oraclelinux", tag: "10", uek: "ol10_UEKR8"}
-          - {name: "oraclelinux", tag: "9", uek: "ol9_UEKR8", gcc: "gcc-toolset-14"}
+          - {name: "oraclelinux", tag: "9", uek: "ol9_UEKR8"}
           - {name: "oraclelinux", tag: "8", uek: "ol8_UEKR7", gcc: "gcc-toolset-11"}
           - {name: "ubuntu", tag: "26.04"}
           - {name: "ubuntu", tag: "24.04"}
@@ -65,11 +65,12 @@ jobs:
       # Relax crypto policies to allow RSA signatures
       run: |
         dnf config-manager --set-enabled ${{ matrix.distro.uek }}
-        dnf install -y gawk diffutils elfutils-libelf gcc kernel-uek kernel-uek-devel make openssl patch crypto-policies-scripts
+        dnf install -y gawk diffutils elfutils-libelf gcc kernel kernel-devel kernel-uek kernel-uek-devel make openssl patch crypto-policies-scripts
         update-crypto-policies --set LEGACY
         make install-redhat
         if [ -n "${{ matrix.distro.gcc }}" ]; then
-          echo "build_environment=\"/opt/rh/${{ matrix.distro.gcc }}/enable\"" >> /etc/dkms/framework.conf.d/uek.conf
+          echo 'if [[ $kernelver == *uek* ]]; then source /opt/rh/${{ matrix.distro.gcc }}/enable; fi' > /etc/dkms/uek.env
+          echo 'build_environment="/etc/dkms/uek.env"' > /etc/dkms/framework.conf.d/uek.conf
         fi
 
     - name: Install Alpine dependencies
@@ -114,28 +115,39 @@ jobs:
         apt-get install -qy gcc make linux-headers-generic linux-image-generic openssl pahole patch shim-signed
         make install-debian
 
+    - name: Check that the modules are built by the GCC of each kernel on Oracle Linux
+      if: matrix.distro.name == 'oraclelinux'
+      run: |
+        dkms add test/dkms_test-1.0
+        for kernel in $(ls /lib/modules); do
+            dkms build -k "$kernel" -m dkms_test -v 1.0
+            kernel_gcc=$(sed -n 's/^CONFIG_GCC_VERSION=\([0-9]*\)[0-9]\{4\}$/\1/p' "/lib/modules/$kernel/build/.config")
+            module_gcc=$(xz -dc "/var/lib/dkms/dkms_test/1.0/$kernel/$(uname -m)/module/dkms_test.ko.xz" | strings | sed -n 's/^GCC: (GNU) \([0-9]*\)\..*/\1/p' | sort -u)
+            echo "Kernel $kernel is built by GCC $kernel_gcc, the module by GCC $module_gcc"
+            [ -n "$kernel_gcc" ] && [ "$kernel_gcc" = "$module_gcc" ]
+        done
+        dkms remove --all -m dkms_test -v 1.0
+
     - name: Run tests
       run: |
         for moddir in /usr/lib/modules/ /lib/modules/; do
             if [ -e "$moddir" ]; then
-                kernels=$(find "$moddir" -maxdepth 1 -type d -exec basename {} \;)
+                kernels=$(find "$moddir" -mindepth 1 -maxdepth 1 -type d -exec basename {} \;)
                 break
             fi
         done
 
-        # There should be two entries - "modules" and the kernel we installed
-        if [ $(echo "${kernels}" | wc -l) -ne 2 ]; then
+        # There should be one kernel, and two on Oracle Linux - the Red Hat compatible one and UEK
+        if [ $(echo "${kernels}" | wc -l) -ne ${{ matrix.distro.name == 'oraclelinux' && 2 || 1 }} ]; then
             echo >&2 "Error: invalid number of kernels installed"
         fi
 
-        KERNEL_VER=$(echo "${kernels}" | tail -n1)
-        if [ -z "${KERNEL_VER}" ] ; then
+        if [ -z "${kernels}" ] ; then
             echo >&2 "Error: no kernel package found"
             exit 1
         fi
 
-        echo "Found kernel ${KERNEL_VER}"
-        export KERNEL_VER
+        echo "Found kernels:" ${kernels}
 
         echo "Module search paths"
         for depmod in /etc/depmod.d/ /usr/lib/depmod.d/ /lib/depmod.d/; do
@@ -143,6 +155,9 @@ jobs:
         done
 
         # Run all tests
-        ./run_test.sh
+        for KERNEL_VER in ${kernels}; do
+            export KERNEL_VER
+            ./run_test.sh
+        done
 
         make uninstall
