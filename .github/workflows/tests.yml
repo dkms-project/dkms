@@ -37,8 +37,8 @@ jobs:
           - {name: "opensuse/leap", tag: "16.1", variant: "-default", url: "registry.opensuse.org/"}
           - {name: "opensuse/leap", tag: "16.0", variant: "-default", url: "registry.opensuse.org/"}
           - {name: "oraclelinux", tag: "10", uek: "ol10_UEKR8"}
-          - {name: "oraclelinux", tag: "9", uek: "ol9_UEKR8", gcc: "gcc-toolset-14"}
-          - {name: "oraclelinux", tag: "8", uek: "ol8_UEKR7", gcc: "gcc-toolset-11"}
+          - {name: "oraclelinux", tag: "9", uek: "ol9_UEKR8"}
+          - {name: "oraclelinux", tag: "8", uek: "ol8_UEKR7"}
           - {name: "ubuntu", tag: "26.04"}
           - {name: "ubuntu", tag: "24.04"}
           - {name: "ubuntu", tag: "22.04"}
@@ -68,9 +68,6 @@ jobs:
         dnf install -y gawk diffutils elfutils-libelf gcc kernel-uek kernel-uek-devel make openssl patch crypto-policies-scripts
         update-crypto-policies --set LEGACY
         make install-redhat
-        if [ -n "${{ matrix.distro.gcc }}" ]; then
-          echo "build_environment=\"/opt/rh/${{ matrix.distro.gcc }}/enable\"" >> /etc/dkms/framework.conf.d/uek.conf
-        fi
 
     - name: Install Alpine dependencies
       if: matrix.distro.name == 'alpine'

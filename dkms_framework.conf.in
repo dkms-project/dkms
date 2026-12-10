@@ -63,6 +63,8 @@
 # Path to a file containing environment variables to be sourced by DKMS.
 # This file will be sourced for the build command. $kernelver can be used in
 # the environment file to represent the target kernel version.
+# When not set, and the kernel was built by another major version of GCC than
+# the default one, the gcc-toolset of that version is enabled, if installed.
 # build_environment=""
 
 # Command to run at the end of every DKMS transaction, for example after a new
