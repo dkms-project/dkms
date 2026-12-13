@@ -1558,6 +1558,27 @@ do_build()
         source <( (source "$build_environment" &>/dev/null; export -p) )
     fi
 
+    # Use the gcc-toolset of the kernel's compiler when it is not the default one
+    if [[ -z "$build_environment" ]]; then
+        local gcc_config kernel_gcc_major system_gcc_major toolset_gcc toolset_enable
+        for gcc_config in "$kernel_source_dir/include/config/auto.conf" "$kernel_source_dir/.config" "$kernel_config"; do
+            [[ -e $gcc_config ]] && break
+        done
+        # CONFIG_GCC_VERSION is 140201 for GCC 14.2.1, and 0 for Clang
+        kernel_gcc_major=$(sed -n 's|^CONFIG_GCC_VERSION=\([0-9]*\)[0-9]\{4\}$|\1|p' "$gcc_config" 2>/dev/null)
+        system_gcc_major=$("${CC:-gcc}" -dumpversion 2>/dev/null | cut -d. -f1)
+        toolset_gcc="/opt/rh/gcc-toolset-${kernel_gcc_major}/root/usr/bin/gcc"
+        for toolset_enable in "/opt/rh/gcc-toolset-${kernel_gcc_major}/enable" \
+                              "/usr/lib/gcc-toolset/${kernel_gcc_major}-env.source"; do
+            [[ -f $toolset_enable ]] && break
+        done
+        if [[ -n "$kernel_gcc_major" && "$kernel_gcc_major" != "$system_gcc_major" &&
+              -x "$toolset_gcc" && -f "$toolset_enable" ]]; then
+            # shellcheck disable=SC1090
+            source <( (source "$toolset_enable" &>/dev/null; export -p) )
+        fi
+    fi
+
     # Check for missing BUILD_DEPENDS
     bd_missing=
     # shellcheck disable=SC2153
