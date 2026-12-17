@@ -1040,9 +1040,21 @@ Define a custom script to point to a specific GCC (
 .B build_environment="/opt/gcc12/env"
 
 Enable the software collection
-.B gcc-toolset-11
-and use it for building an UEK kernel on Oracle Linux:
-.B build_environment="/opt/rh/gcc-toolset-11/enable"
+.B gcc-toolset-14
+only when building for an UEK kernel on Oracle Linux 9, which is built with it, so that the Red Hat compatible kernel installed on the same system keeps using the default
+.BR gcc :
+.B build_environment="/etc/dkms/uek.env"
+with
+.I /etc/dkms/uek.env
+containing:
+.sp
+.in +4n
+.nf
+if [[ $kernelver == *uek* ]]; then
+    source /opt/rh/gcc-toolset-14/enable
+fi
+.fi
+.in
 .TP
 .B post_transaction
 If the directive is set to any non null-value, the content of the directive will be executed with any command that change the content of the kernel modules folder, that is
