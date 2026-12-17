@@ -62,7 +62,14 @@
 
 # Path to a file containing environment variables to be sourced by DKMS.
 # This file will be sourced for the build command. $kernelver can be used in
-# the environment file to represent the target kernel version.
+# the environment file to represent the target kernel version, for example to
+# enable a GCC toolset only for the kernels that were built with it:
+#
+#   $ cat /etc/dkms/uek.env
+#   if [[ $kernelver == *uek* ]]; then
+#       source /opt/rh/gcc-toolset-14/enable
+#   fi
+#
 # build_environment=""
 
 # Command to run at the end of every DKMS transaction, for example after a new
