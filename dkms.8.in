@@ -674,6 +674,19 @@ to use the corresponding make command in the
 .B MAKE[#]
 directive array to build your module.
 .TP
+.B CLEAN=
+(deprecated)
+The
+.B CLEAN
+directive used to contain a command for cleaning the ephemeral build tree right before it gets deleted.
+For backwards compatibility with older DKMS versions
+.B CLEAN="true"
+can be used instead of removing the directive from
+.I dkms.conf
+entirely.
+This will turn the unneeded cleanup command into a no-op on older DKMS versions
+while suppressing the deprecation warning on newer versions.
+.TP
 .B NO_WEAK_MODULES=
 The
 .B NO_WEAK_MODULES
