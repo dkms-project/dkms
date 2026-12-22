@@ -3151,6 +3151,7 @@ autoinstall() {
                 status=$?
                 if (( status == 0 )); then
                     installed_modules[${#installed_modules[@]}]="$m"
+                    autoinstall_changed="true"
                     progress=$((progress +1))
                 elif (( status == 77 )); then
                     skipped_modules[${#skipped_modules[@]}]="$m"
@@ -3540,6 +3541,7 @@ die_is_fatal="yes"
 no_depmod=""
 delayed_depmod=""
 prepared_kernel="none"
+autoinstall_changed=""
 
 action_re='^(remove|(auto|un)?install|match|mktarball|(un)?build|add|status|ldtarball|generate_mok|kernel_(preinst|postinst|prerm))$'
 
@@ -3787,7 +3789,7 @@ case "$action" in
         check_root && autoinstall
         ret=$?
         # Execute post_transaction command if set
-        if [[ $ret -eq 0 && -n "$post_transaction" && ${#installed_modules[@]} -gt 0 ]]; then
+        if [[ $ret -eq 0 && -n "$post_transaction" && $autoinstall_changed ]]; then
             execute_post_transaction
         fi
         exit $ret
