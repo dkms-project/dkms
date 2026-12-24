@@ -127,7 +127,8 @@ To check if Secure Boot is enabled:
 SecureBoot enabled
 ```
 
-With the appropriate key material on the system, enroll the public key:
+With the appropriate key material on the system, enroll the public key.
+DKMS also prints this command, as long as Secure Boot is enabled and the key is not enrolled:
 
 ```
 # mokutil --import /var/lib/dkms/mok.pub
