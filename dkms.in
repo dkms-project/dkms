@@ -580,12 +580,7 @@ safe_source() {
     rm "${tmpfile:?}"
 
     (( show_deprecation_warnings )) || return
-    if (( ${#CLEAN[@]} )); then
-        case "$CLEAN" in
-            true|/bin/true|/usr/bin/true) ;;
-            *)  deprecated "CLEAN ($to_source_file)" ;;
-        esac
-    fi
+    (( ${#CLEAN[@]} )) && deprecated "CLEAN ($to_source_file)"
     (( ${#REMAKE_INITRD[@]} )) && deprecated "REMAKE_INITRD ($to_source_file)"
     (( ${#MODULES_CONF[@]} )) && deprecated "MODULES_CONF ($to_source_file)"
     (( ${#MODULES_CONF_OBSOLETES[@]} )) && deprecated "MODULES_CONF_OBSOLETES ($to_source_file)"
