@@ -1299,6 +1299,17 @@ prepare_kernel()
     }
 }
 
+# With Secure Boot the kernel may only load modules signed with an enrolled key.
+# Tell how to enroll it.
+hint_mok_enrollment()
+{
+    [[ $(mokutil --sb-state 2>/dev/null) = "SecureBoot enabled" ]] || return 0
+    [[ $(mokutil --test-key "$mok_certificate" 2>/dev/null) = *" is not enrolled" ]] || return 0
+    echo "This certificate is not enrolled. To load the signed modules with Secure Boot, run this command,"
+    echo "reboot, and confirm the enrollment in the MOK manager:"
+    printf 'mokutil --import %q\n' "$mok_certificate"
+}
+
 prepare_mok()
 {
     if [[ ! $mok_signing_key ]]; then
@@ -1390,6 +1401,7 @@ prepare_mok()
         return 1
     fi
 
+    hint_mok_enrollment
     return 0
 }
 
