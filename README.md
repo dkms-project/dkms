@@ -89,6 +89,29 @@ sign_file="/lib/modules/${kernelver}/build/scripts/sign-file"
 
 The variable `mok_signing_key` can also be a `pkcs11:...` string for a [PKCS#11 engine](https://www.rfc-editor.org/rfc/rfc7512), as long as the `sign_file` program supports it.
 
+### Keys with a passphrase
+
+The key that DKMS generates has no passphrase.
+If you use a key that has one, `sign-file` reads the passphrase from the environment variable `KBUILD_SIGN_PIN`.
+Without it, DKMS prints a warning and installs the modules unsigned.
+
+To set the variable, use a script as `sign_file` that runs the real one.
+This way only the signing gets to see the passphrase, not the whole build, and it also works when a new kernel gets installed:
+
+```
+# cat /etc/dkms/framework.conf.d/sign.conf
+sign_file="/etc/dkms/sign-file"
+# cat /etc/dkms/sign-file
+#!/bin/sh
+KBUILD_SIGN_PIN=$(cat /etc/dkms/sign-file.pin) || exit 1
+export KBUILD_SIGN_PIN
+exec "/lib/modules/$kernelver/build/scripts/sign-file" "$@"
+```
+
+DKMS passes the version of the target kernel to the script as `$kernelver`.
+The script must be executable, and the file with the passphrase should be readable only by root.
+The script can also get the passphrase from somewhere else, such as a password manager.
+
 ### Code Signing extended key usage validation
 
 Your kernel might be patched and compiled with the option `CONFIG_CHECK_CODESIGN_EKU` to assist with compliance to the NIAP Protection Profile for General Purpose Operating Systems.

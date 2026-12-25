@@ -1013,6 +1013,14 @@ are non-existent, dkms will re-create both files.
 can also be a "pkcs11:..." string for PKCS#11 engine, as long as the
 .B sign-file
 program supports it.
+
+If the key has a passphrase,
+.B sign-file
+reads it from the environment variable
+.BR KBUILD_SIGN_PIN .
+To set it, use a script as
+.B sign_file
+that runs the real one with the same arguments. Without the variable, the modules do not get signed.
 .TP
 .B modprobe_on_install
 Automatically load the built modules upon successful installation.
