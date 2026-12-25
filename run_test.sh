@@ -207,6 +207,8 @@ generalize_expected_output() {
         sed -i '/^\/sys\/firmware\/efi\/efivars not found, aborting./d' "${output_log}"
         sed -i '/^Certificate or key are missing, generating them using update-secureboot-policy...$/d' "${output_log}"
         sed -i '/^Certificate or key are missing, generating self signed certificate for MOK...$/d' "${output_log}"
+        # Depends on the machine. It has its own test.
+        sed -i '/^This certificate is not enrolled\. /,/^mokutil --import /d' "${output_log}"
     else
         sed -i "/^Binary .* not found, modules won't be signed$/d" "${output_log}"
         # Uncomment the following line to run this script with --no-signing-tool on platforms where the sign-file tool exists
@@ -879,6 +881,38 @@ Warning: Failed to sign module '/var/lib/dkms/dkms_test/1.0/build/dkms_test.ko'!
 
 EOF
     rm "${tmpdir}/dkms_test_private_key"
+
+    echo 'Building the test module with Secure Boot and a certificate that is not enrolled'
+    # $1: output of mokutil --sb-state, $2: output of mokutil --test-key, $3: number of times the hint is expected
+    # $4: name of the certificate as printed in the hint
+    check_mok_hint() {
+        cat > "${tmpdir}/mokutil" << EOF
+#!/bin/sh
+if [ "\$1" = --sb-state ]; then
+    printf '%b\n' '$1'
+else
+    echo "\$2 $2"
+fi
+EOF
+        chmod +x "${tmpdir}/mokutil"
+        PATH="${tmpdir}:${PATH}" dkms build -k "${KERNEL_VER}" -m dkms_test -v 1.0 --force > "${tmpdir}/mok_hint.log" 2>&1
+        if [[ $(grep -cxF "mokutil --import ${tmpdir}/${4:-dkms_test_certificate}" "${tmpdir}/mok_hint.log") != "$3" ]]; then
+            echo >&2 "Error: expected the hint to enroll the certificate $3 times with '$1' and '$2'"
+            cat "${tmpdir}/mok_hint.log" >&2
+            return 1
+        fi
+    }
+    install_framework_conf test/framework/temp_key_cert.conf /etc/dkms/framework.conf.d/dkms_test_framework.conf
+    check_mok_hint 'SecureBoot enabled' 'is not enrolled' 1
+    check_mok_hint 'SecureBoot enabled' 'is already enrolled' 0
+    check_mok_hint 'SecureBoot enabled\nSecureBoot validation is disabled in shim' 'is not enrolled' 0
+    check_mok_hint 'SecureBoot disabled' 'is not enrolled' 0
+
+    echo 'Building the test module with a space in the path of the certificate'
+    mv "${tmpdir}/dkms_test_certificate" "${tmpdir}/dkms_test certificate"
+    sed -i 's/dkms_test_certificate/dkms_test certificate/' /etc/dkms/framework.conf.d/dkms_test_framework.conf
+    check_mok_hint 'SecureBoot enabled' 'is not enrolled' 1 'dkms_test\ certificate'
+    rm "${tmpdir}/mokutil" "${tmpdir}/mok_hint.log" "${tmpdir}/dkms_test_private_key" "${tmpdir}/dkms_test certificate"
 
     echo 'Building the test module with path contains variables in framework file'
     mkdir "${tmpdir}/dkms_test_dir_${KERNEL_VER}/"
