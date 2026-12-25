@@ -3249,6 +3249,27 @@ Error! Bad conf file.
 File: ${abspwd}/test/dkms_conf_test_empty/dkms.conf does not represent a valid dkms.conf file.
 EOF
 
+echo 'Testing dkms add with a name or a version that cannot be a directory (expected error)'
+BAD_NAME_DIR=$(mktemp -d)
+for name in . .. ../dkms_test 'dkms test' dkms{/,:,\,,%,\&,\;,\|,\<,\>,\(,\),\[,\],\{,\},\*,\?,\\,\',\",\$,\`}test; do
+    printf 'PACKAGE_NAME=%q\nPACKAGE_VERSION=1.0\n' "${name}" > "${BAD_NAME_DIR}/dkms.conf"
+    cat > "${BAD_NAME_DIR}/expected" << EOF
+
+Error! Invalid name or version of a module: '${name}'
+It cannot be '.' or '..', or contain whitespace or any of / : , % & ; | < > ( ) [ ] { } * ? \\ ' " \$ \`
+EOF
+    # These are evaluated in dkms.conf, and do not end up in the name
+    if [[ ${name} != *[\"\$\`]* ]]; then
+        run_with_expected_error 1 dkms add "${BAD_NAME_DIR}" < "${BAD_NAME_DIR}/expected"
+    else
+        run_with_expected_error 1 dkms add -m "${name}" -v 1.0 < "${BAD_NAME_DIR}/expected"
+    fi
+    run_with_expected_error 1 dkms add -m dkms_test -v "${name}" < "${BAD_NAME_DIR}/expected"
+done
+rm -r "${BAD_NAME_DIR}"
+run_status_with_expected_output 'dkms_test' << EOF
+EOF
+
 echo 'Testing dkms.conf with invalid values (expected error)'
 run_with_expected_error 8 dkms add test/dkms_conf_test_invalid << EOF
 dkms.conf: Error! No 'BUILT_MODULE_NAME' directive specified for record #0.

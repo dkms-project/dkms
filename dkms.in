@@ -30,6 +30,7 @@
 # 1: check_rw_dkms_tree(): No write access to DKMS tree at ...
 # 1: mktemp_or_die(): Unable to make temporary file/directory.
 # 1: check_module_args(): Arguments <module> and <module-version> are not specified.
+# 1: check_module_name(): Invalid name or version ...
 # 1: run_match(): Invalid number of parameters passed.
 # 1: global: If more than one arch is specified on the command line, then there "must be an equal number of kernel versions also specified (1:1 relationship).
 # 2: global: Unknown option: ...
@@ -1143,6 +1144,19 @@ check_module_args() {
         "       $1 -m <module> -v <module-version>"
 }
 
+# The name and the version of a module become directories. Refuse what would end
+# up in another directory, and what Kbuild or the shell that runs it does not
+# support in a path.
+check_module_name() {
+    local name
+    for name in "$module" "$module_version"; do
+        [[ $name = . || $name = .. || $name = *[[:space:]/:,%\&\;\|\<\>\(\)]* || \
+            $name = *[][{}*?\\\'\"\$\`]* ]] || continue
+        die 1 "Invalid name or version of a module: '$name'" \
+            "It cannot be '.' or '..', or contain whitespace or any of / : , % & ; | < > ( ) [ ] { } * ? \\ ' \" \$ \`"
+    done
+}
+
 read_conf_or_die() {
     read_conf "$@" && return
     die 8 "Bad conf file."\
@@ -1247,6 +1261,7 @@ add_module()
 
     # Check that we have all the arguments
     check_module_args add
+    check_module_name
 
     # Do stuff for --rpm_safe_upgrade
     if [[ $rpm_safe_upgrade ]]; then
@@ -2819,16 +2834,17 @@ load_tarball()
             echo "Malformed dkms.conf, refusing to load." >&2
             continue
         fi
-        if is_module_added "$PACKAGE_NAME" "$PACKAGE_VERSION" && \
+        module="$PACKAGE_NAME"; module_version="$PACKAGE_VERSION"
+        check_module_name
+        if is_module_added "$module" "$module_version" && \
             [[ ! $force ]]; then
-            die 8 "$PACKAGE_NAME/$PACKAGE_VERSION is already added!" \
+            die 8 "$module/$module_version is already added!" \
             "Aborting."
         fi
         # Success!
         break
     done
 
-    module="$PACKAGE_NAME"; module_version="$PACKAGE_VERSION"
     echo ""
     echo "Loading tarball for $module/$module_version"
     case $loc in
@@ -3026,6 +3042,7 @@ add_source_tree() {
     fi
     module="$PACKAGE_NAME"
     module_version="$PACKAGE_VERSION"
+    check_module_name
     if [[ $force && -d $source_tree/$module-$module_version ]]; then
         echo >&2
         echo "Forcing install of $module/$module_version"
