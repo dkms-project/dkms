@@ -530,10 +530,15 @@ name that is used with the
 option when building, adding, etc. and may not necessarily be the same as the
 .B MODULE_NAME.
 This directive must be present in every DKMS configuration file.
+The name cannot be "." or "..", or contain whitespace or any of the characters
+/ : , % & ; | < > ( ) [ ] { } * ? \e \(aq \(dq $ \(ga
 .TP
 .B PACKAGE_VERSION=
 This directive is used to give the version associated with the entire package of modules being installed within that dkms
 package. This directive must be present in every DKMS configuration file.
+The same characters as in
+.B PACKAGE_NAME
+are not allowed.
 .TP
 .B BUILT_MODULE_NAME[#]=
 This directive gives the name of the module just after it is built. If your DKMS module
