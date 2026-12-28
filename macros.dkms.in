@@ -9,6 +9,7 @@
 # -m can be omitted if %{dkms_name} is defined, the version defaults to %{version}.
 
 %dkms_post(m:v:) \
+export DKMS_RPM_SCRIPTLET=1 \
 _dkms_m=%{-m*}%{!-m:%{?dkms_name}%{!?dkms_name:%{error:dkms_post: pass -m <module> or define %%{dkms_name}}}} \
 _dkms_v=%{-v*}%{!-v:%{version}} \
 # Packages without these macros remove the same version when upgraded, unless \
@@ -28,6 +29,7 @@ fi \
 %{nil}
 
 %dkms_preun(m:v:) \
+export DKMS_RPM_SCRIPTLET=1 \
 _dkms_m=%{-m*}%{!-m:%{?dkms_name}%{!?dkms_name:%{error:dkms_preun: pass -m <module> or define %%{dkms_name}}}} \
 _dkms_v=%{-v*}%{!-v:%{version}} \
 if [ $1 -eq 0 ]; then \

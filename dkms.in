@@ -274,7 +274,8 @@ show_usage()
     echo "Usage: $0 [action] [options]"
     echo "  [action]  = { add | remove | build | unbuild | install | uninstall | match |"
     echo "               autoinstall | mktarball | ldtarball | status | generate_mok |"
-    echo "               kernel_preinst | kernel_postinst | kernel_prerm }"
+    echo "               kernel_preinst | kernel_postinst | kernel_prerm |"
+    echo "               post_transaction }"
     echo "  [options] = [-m module] [-v module-version] [-k kernel-version] [-a arch]"
     echo "              [-c dkms.conf-location] [-q] [--force] [--force-version-override] [--all]"
     echo "              [--templatekernel=kernel] [--directive='cli-directive=cli-value']"
@@ -3555,7 +3556,7 @@ delayed_depmod=""
 prepared_kernel="none"
 autoinstall_changed=""
 
-action_re='^(remove|(auto|un)?install|match|mktarball|(un)?build|add|status|ldtarball|generate_mok|kernel_(preinst|postinst|prerm))$'
+action_re='^(remove|(auto|un)?install|match|mktarball|(un)?build|add|status|ldtarball|generate_mok|kernel_(preinst|postinst|prerm)|post_transaction)$'
 
 # Parse command line arguments
 while (($# > 0)); do
@@ -3753,6 +3754,13 @@ fi
 
 # Execute post-transaction command if set and log its output
 execute_post_transaction() {
+    # The RPM macros set DKMS_RPM_SCRIPTLET, the command is then executed by
+    # "dkms post_transaction" at the end of the RPM transaction
+    if [[ $DKMS_RPM_SCRIPTLET ]]; then
+        printf '%s\n' "${kernelver[@]}" >> "$dkms_tree/post_transaction.pending"
+        return
+    fi
+
     # Blank the log file before starting
     : > "$dkms_tree/post_transaction.log"
 
@@ -3760,6 +3768,28 @@ execute_post_transaction() {
     read_framework_conf "$dkms_framework_post_transaction"
 
     invoke_command "$post_transaction" "Executing post-transaction command" "$dkms_tree/post_transaction.log" background
+}
+
+# Execute the deferred post-transaction command, only once per kernel if it uses
+# $kernelver
+execute_pending_post_transaction() {
+    local pending="$dkms_tree/post_transaction.pending"
+    local last=''
+    local k
+    local -a kernels
+
+    [[ -f $pending ]] || return 0
+    mapfile -t kernels < <(sort -u "$pending")
+    rm -f "$pending"
+
+    : > "$dkms_tree/post_transaction.log"
+    for k in "${kernels[@]}"; do
+        kernelver=("$k")
+        read_framework_conf "$dkms_framework_post_transaction"
+        [[ $post_transaction && $post_transaction != "$last" ]] || continue
+        last="$post_transaction"
+        invoke_command "$post_transaction" "Executing post-transaction command" "$dkms_tree/post_transaction.log" background
+    done
 }
 
 case "$action" in
@@ -3830,6 +3860,9 @@ case "$action" in
         ;;
     kernel_preinst | kernel_postinst | kernel_prerm)
         check_root && have_one_kernel "$action" && "$action"
+        ;;
+    post_transaction)
+        check_root && execute_pending_post_transaction
         ;;
     *)
         error "Unknown action specified: \"$action\""
