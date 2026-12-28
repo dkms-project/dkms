@@ -1077,7 +1077,9 @@ triggering the restart of services not contained in a DKMS package, etc.). The c
 .B eval
 and the variable
 .B $kernelver
-can be used to represent the target kernel version. Some examples:
+can be used to represent the target kernel version. When RPM packages of DKMS modules are installed, updated or removed, it is executed only once at the end of the RPM transaction, or once per kernel if it uses
+.BR $kernelver .
+Some examples:
 
 Regenerate the ram disk for the target kernel:
 .B post_transaction="dracut --force --kver $kernelver"

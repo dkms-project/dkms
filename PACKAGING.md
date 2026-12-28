@@ -134,6 +134,26 @@ sed -i -e 's/^PACKAGE_VERSION=.*/PACKAGE_VERSION="%{version}"/' src/dkms.conf
 
 Do not add a `%postun` scriptlet for DKMS: once the files are gone `dkms remove` cannot read `dkms.conf` anymore.
 
+### Packaging `dkms` itself
+
+With these macros, the command set as `post_transaction` in `framework.conf` does not run in the scriptlets of the module packages. At that point, a kernel in the same transaction has not been added to `/boot` by `kernel-install` yet, so commands like `dracut --regenerate-all` can fail.
+
+The `dkms` package has to run it with the following scriptlets. RPM runs the file triggers once, after all the `%posttrans` scriptlets:
+
+```spec
+%preun
+# The triggers do not run if dkms is erased along with the module packages:
+if [ $1 -eq 0 ]; then
+    dkms post_transaction || :
+fi
+
+%transfiletriggerin -- %{_usrsrc}
+dkms post_transaction || :
+
+%transfiletriggerpostun -- %{_usrsrc}
+dkms post_transaction || :
+```
+
 ### Migrating existing RPM packages
 
 Packages with hand written scriptlets like the following:

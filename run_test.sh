@@ -715,6 +715,36 @@ This is a test message as post transaction. Kernel version is ${KERNEL_VER}
 ----------------------------------------------------------------
 EOF
 
+echo 'Defer the post-transaction command in an RPM scriptlet'
+for _ in 1 2; do
+    run_with_expected_output env DKMS_RPM_SCRIPTLET=1 dkms install -k "${KERNEL_VER}" -m dkms_test -v 1.0 --force << EOF
+Module dkms_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+
+Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+done
+
+echo 'Execute the deferred post-transaction command only once'
+run_with_expected_output dkms post_transaction << EOF
+Executing post-transaction command... done.
+EOF
+check_make_log_content "/var/lib/dkms/post_transaction.log" << EOF
+
+<timestamp>
+# command: echo This is a test message as post transaction. Kernel version is ${KERNEL_VER}
+This is a test message as post transaction. Kernel version is ${KERNEL_VER}
+
+# exit code: 0
+# elapsed time: <hh:mm:ss>
+----------------------------------------------------------------
+EOF
+run_with_expected_output dkms post_transaction << EOF
+EOF
+
 rm /etc/dkms/framework.conf.d/dkms_test_framework.conf
 
 echo 'Uninstalling the test module'
