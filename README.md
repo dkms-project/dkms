@@ -89,6 +89,15 @@ sign_file="/lib/modules/${kernelver}/build/scripts/sign-file"
 
 The variable `mok_signing_key` can also be a `pkcs11:...` string for a [PKCS#11 engine](https://www.rfc-editor.org/rfc/rfc7512), as long as the `sign_file` program supports it.
 
+If the key has a passphrase or a PIN, write it to a file that only root can read and set `mok_signing_pin_file`:
+
+```
+mok_signing_pin_file="/etc/dkms/mok.pin"
+```
+
+DKMS passes it to `sign_file` in the environment variable `KBUILD_SIGN_PIN`.
+To get it from somewhere else, such as a password manager, use a script as `sign_file` that sets the variable and runs the real one.
+
 ### Code Signing extended key usage validation
 
 Your kernel might be patched and compiled with the option `CONFIG_CHECK_CODESIGN_EKU` to assist with compliance to the NIAP Protection Profile for General Purpose Operating Systems.

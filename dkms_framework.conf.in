@@ -47,6 +47,10 @@
 # mok_signing_key=/var/lib/dkms/mok.key
 # mok_certificate=/var/lib/dkms/mok.pub
 
+# File containing the passphrase or PIN of mok_signing_key, if it has one. It
+# should be readable only by root:
+# mok_signing_pin_file=/etc/dkms/mok.pin
+
 # Automatically modprobe the built modules upon successful installation:
 # modprobe_on_install="true"
 
