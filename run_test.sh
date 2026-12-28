@@ -68,6 +68,9 @@ TEST_TMPFILES=(
     "${tmpdir}/dkms_test_private_key"
     "${tmpdir}/dkms_test_certificate"
     "${tmpdir}/dkms_test_kconfig"
+    "${tmpdir}/dkms_test_sign_file"
+    "${tmpdir}/dkms_test_pin"
+    "${tmpdir}/dkms_test_pin_used"
     "/etc/dkms/framework.conf.d/dkms_test_framework.conf"
     "/etc/dkms/no-autoinstall"
     "test_cmd_output.log"
@@ -910,6 +913,36 @@ Building module(s)... done.${SIGNING_MESSAGE}
 Warning: Failed to sign module '/var/lib/dkms/dkms_test/1.0/build/dkms_test.ko'!
 
 EOF
+
+    echo 'Building the test module with a missing mok_signing_pin_file'
+    install_framework_conf test/framework/pin_file.conf /etc/dkms/framework.conf.d/dkms_test_framework.conf
+    cat > "${tmpdir}/dkms_test_sign_file" << EOF
+#!/bin/sh
+printf '%s\n' "\$KBUILD_SIGN_PIN" > "${tmpdir}/dkms_test_pin_used"
+EOF
+    chmod +x "${tmpdir}/dkms_test_sign_file"
+    run_with_expected_output dkms build -k "${KERNEL_VER}" -m dkms_test -v 1.0 --force << EOF
+Sign command: ${tmpdir}/dkms_test_sign_file
+PIN file ${tmpdir}/dkms_test_pin not found, modules won't be signed
+
+Building module(s)... done.
+EOF
+
+    echo 'Building the test module with mok_signing_pin_file'
+    # shellcheck disable=SC2016
+    echo 'a$$b  "c\d`e' > "${tmpdir}/dkms_test_pin"
+    run_with_expected_output dkms build -k "${KERNEL_VER}" -m dkms_test -v 1.0 --force << EOF
+Sign command: ${tmpdir}/dkms_test_sign_file
+Signing key: ${tmpdir}/dkms_test_private_key
+Public certificate (MOK): ${tmpdir}/dkms_test_certificate
+
+Building module(s)... done.${SIGNING_MESSAGE}
+EOF
+    if ! cmp "${tmpdir}/dkms_test_pin" "${tmpdir}/dkms_test_pin_used"; then
+        echo >&2 "Error: sign_file did not get the content of mok_signing_pin_file"
+        exit 1
+    fi
+    rm "${tmpdir}/dkms_test_sign_file" "${tmpdir}/dkms_test_pin" "${tmpdir}/dkms_test_pin_used"
     rm "${tmpdir}/dkms_test_private_key"
 
     echo 'Building the test module with Secure Boot and a certificate that is not enrolled'

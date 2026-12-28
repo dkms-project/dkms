@@ -106,7 +106,7 @@ readonly dkms_framework_nonsigning_variables="source_tree dkms_tree install_tree
    compress_gzip_opts compress_xz_opts compress_zstd_opts build_environment post_transaction"
 # All of the signing related variables we will accept from framework.conf.
 readonly dkms_framework_signing_variables="sign_file mok_signing_key mok_certificate
-   try_sign_modules"
+   mok_signing_pin_file try_sign_modules"
 
 # The post transaction command we will accept from framework.conf
 readonly dkms_framework_post_transaction="post_transaction"
@@ -1462,6 +1462,11 @@ prepare_signing()
         return
     fi
 
+    if [[ $mok_signing_pin_file && ! -f $mok_signing_pin_file ]]; then
+        echo "PIN file ${mok_signing_pin_file} not found, modules won't be signed"
+        return
+    fi
+
     if prepare_mok; then
         do_signing=1
     fi
@@ -1717,7 +1722,13 @@ do_build()
 
         if (( do_signing )); then
             echo "Signing module $built_module"
-            if ! signing_command_output=$("$sign_file" "$sign_hash" "$mok_signing_key" "$mok_certificate" "$built_module" 2>&1); then
+            # Set the PIN only for the signing command
+            if ! signing_command_output=$(
+                if [[ $mok_signing_pin_file ]]; then
+                    KBUILD_SIGN_PIN=$(<"$mok_signing_pin_file")
+                    export KBUILD_SIGN_PIN
+                fi
+                "$sign_file" "$sign_hash" "$mok_signing_key" "$mok_certificate" "$built_module" 2>&1); then
                 warn "Failed to sign module '$built_module'!" "$signing_command_output"
             fi
         fi
