@@ -491,6 +491,13 @@ module will be removed from your kernel tree and placed into
 will put these back as well. Only if a module was placed there by an old version that did
 not save its path in an .origin file next to it, it stays there until you manually delete
 it.
+
+If a module is from a .deb package, it stays in its directory, but gets renamed to
+<file>.distrib with
+.BR dpkg-divert (1),
+and what gets saved is a link to it. If there is another module in its place later
+on, the original one is not left as <file>.old. Instead, the uninstall fails, and can
+be repeated once the other one is gone.
 .SH DKMS.CONF
 When performing an
 .BR add ,

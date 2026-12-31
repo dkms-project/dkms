@@ -2575,6 +2575,572 @@ check_no_dkms_test
 
 fi  # rebuild_dependencies tests
 
+if [[ ! $only || $only = divert ]] && command -v dpkg-deb >/dev/null && command -v dpkg-divert >/dev/null; then
+
+############################################################################
+echo '*** Testing replacement of a module from a .deb package'
+############################################################################
+
+# The package has to stay intact according to dpkg, and it may get upgraded
+# while its module is replaced. The upgraded module has to be put back then.
+
+divert_package="dkms-divert-test"
+divert_root="${tmpdir}/dkms_divert_test"
+divert_module="/lib/modules/${KERNEL_VER}/kernel/drivers/dkms_divert_test/dkms_test.ko${mod_compression_ext}"
+TEST_TMPDIRS+=("${divert_root}/")
+
+# $1: version of the package. The module gets it as mtime, to tell them apart.
+# $2: suffix of the module, for another package
+install_divert_package() {
+    local file
+    file="${divert_root}$(readlink -f /lib/modules)/${divert_module#/lib/modules/}${2:-}"
+    rm -rf "${divert_root}"
+    mkdir -p "${divert_root}/DEBIAN" "${file%/*}"
+    cp "${tmpdir}/dkms_divert_test.ko" "${file}"
+    touch -d "@$1" "${file}"
+    printf '%s\n' "Package: ${divert_package}${2:+-other}" "Version: $1" 'Architecture: all' \
+        'Maintainer: DKMS <dkms@example.invalid>' 'Description: DKMS test' > "${divert_root}/DEBIAN/control"
+    (cd "${divert_root}" && find . -type f -not -path './DEBIAN/*' -printf '%P\0' | xargs -0 md5sum > DEBIAN/md5sums)
+    chmod -R go-w "${divert_root}"
+    dpkg-deb --build "${divert_root}" "${divert_root}.deb" > /dev/null
+    dpkg -i "${divert_root}.deb" > /dev/null
+    rm -rf "${divert_root}" "${divert_root}.deb"
+}
+
+# $1: version of the package expected in the module
+check_divert_package() {
+    local output
+    # If the package is not intact, that is only in the output, not in the exit status
+    if ! output=$(dpkg --verify "${divert_package}" 2>&1) || [[ ${output} ]]; then
+        echo >&2 "Error: package ${divert_package} is not intact"
+        echo "${output}" >&2
+        exit 1
+    fi
+    if [[ $(stat -c %Y "$(dpkg-divert --truename "${divert_path}")") != "$1" ]]; then
+        echo >&2 "Error: the module of ${divert_package} is not from version $1"
+        exit 1
+    fi
+}
+
+echo 'Installing a package with a test module'
+run_with_expected_output dkms add test/dkms_test-1.0 << EOF
+Creating symlink /var/lib/dkms/dkms_test/1.0/source -> /usr/src/dkms_test-1.0
+EOF
+set_signing_message "dkms_test" "1.0"
+run_with_expected_output dkms build -k "${KERNEL_VER}" -m dkms_test -v 1.0 << EOF
+${SIGNING_PROLOGUE}
+Building module(s)... done.${SIGNING_MESSAGE}
+EOF
+cp "/var/lib/dkms/dkms_test/1.0/${KERNEL_VER}/${KERNEL_ARCH}/module/dkms_test.ko${mod_compression_ext}" "${tmpdir}/dkms_divert_test.ko"
+dkms remove -k "${KERNEL_VER}" -m dkms_test -v 1.0 > /dev/null
+remove_module_source_tree /usr/src/dkms_test-1.0
+install_divert_package 1
+divert_path=$(readlink -f "${divert_module%/*}")/${divert_module##*/}
+check_divert_package 1
+
+echo 'Replacing the module of the package'
+run_with_expected_output dkms add test/dkms_replace_test-2.0 << EOF
+Creating symlink /var/lib/dkms/dkms_replace_test/2.0/source -> /usr/src/dkms_replace_test-2.0
+EOF
+set_signing_message "dkms_replace_test" "2.0" "dkms_test"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+${SIGNING_PROLOGUE}
+Building module(s)... done.${SIGNING_MESSAGE}
+Found pre-existing ${divert_module}, archiving for uninstallation
+Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+run_status_with_expected_output 'dkms_replace_test' << EOF
+dkms_replace_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed (Original modules exist)
+EOF
+check_divert_package 1
+
+echo 'Upgrading the package'
+install_divert_package 2
+check_divert_package 2
+if [[ -e ${divert_module} ]]; then
+    echo >&2 "Error: ${divert_module} is back"
+    exit 1
+fi
+
+echo 'Putting the module of the package back'
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Restoring archived original module ${divert_module}
+Running depmod... done.
+EOF
+check_divert_package 2
+if ! [[ -e ${divert_module} ]]; then
+    echo >&2 "Error: ${divert_module} was not restored"
+    exit 1
+fi
+
+echo 'Replacing the module of the package at its own location'
+export ADDON_MODULES_DIR="kernel/drivers/dkms_divert_test"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Installing ${divert_module}
+Running depmod... done.
+EOF
+check_divert_package 2
+
+echo 'Failing to put it back, as there is the module from another DKMS package'
+mv "${divert_module}" "${tmpdir}/dkms_divert_installed.ko"
+cp "${tmpdir}/dkms_divert_test.ko" "${divert_module}"
+run_with_expected_error 6 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Keeping ${divert_module}, as it cannot be identified as ours.
+Restoring archived original module ${divert_module}
+dpkg-divert: error: rename involves overwriting '${divert_path}' with
+  different file '${divert_path}.distrib', not allowed
+Warning: The original module is still in /var/lib/dkms/dkms_replace_test/original_module/${KERNEL_VER}/${KERNEL_ARCH}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+
+Error! Failed to uninstall dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}).
+Fix the cause shown above, then try again.
+EOF
+# Uninstalling the other package puts our module back
+mv -f "${tmpdir}/dkms_divert_installed.ko" "${divert_module}"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Finishing an uninstall that was interrupted.
+Restoring archived original module ${divert_module}
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+unset ADDON_MODULES_DIR
+check_divert_package 2
+
+echo 'Failing to divert the module of the package'
+for state in file link; do
+    if [[ ${state} = file ]]; then
+        echo 'not a module' > "${divert_module}.distrib"
+    else
+        ln -s /nonexistent "${divert_module}.distrib"
+    fi
+    run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Cannot divert ${divert_path}, as ${divert_path}.distrib exists already.
+Running depmod... done.
+
+Error! Archiving '${divert_module}' failed
+EOF
+    rm "${divert_module}.distrib"
+done
+check_divert_package 2
+if [[ -e /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext} ]]; then
+    echo >&2 'Error: the module got installed'
+    exit 1
+fi
+run_status_with_expected_output 'dkms_replace_test' << EOF
+dkms_replace_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: built
+EOF
+
+echo 'Refusing a diversion to a missing file owned by another package'
+install_divert_package 3 .distrib
+rm "${divert_module}.distrib"
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Cannot divert ${divert_path}, as ${divert_path}.distrib belongs to something else:
+${divert_package}-other: ${divert_path}.distrib
+Running depmod... done.
+
+Error! Archiving '${divert_module}' failed
+EOF
+check_divert_package 2
+dpkg --purge "${divert_package}-other" > /dev/null
+
+echo 'Checking the other spelling of a diversion on merged /usr'
+if [[ ${divert_path} = /usr/lib/* && /lib -ef /usr/lib ]]; then
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    dpkg --purge "${divert_package}" > /dev/null
+    mkdir -p "${divert_module%/*}"
+    dpkg-divert --quiet --local --no-rename --divert "${divert_module}.distrib" --add "${divert_module}.other"
+    cp "${tmpdir}/dkms_divert_test.ko" "${divert_module}.distrib"
+    rc=0
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > "${tmpdir}/restore.log" 2>&1 || rc=$?
+    if [[ ${rc} != 6 ]] || ! grep -Fq "Cannot restore ${divert_path}," "${tmpdir}/restore.log" ||
+       ! cmp "${tmpdir}/dkms_divert_test.ko" "${divert_module}.distrib"; then
+        cat "${tmpdir}/restore.log" >&2
+        echo >&2 'Error: did not protect the other diversion'
+        exit 1
+    fi
+    rm "${divert_module}.distrib"
+    dpkg-divert --quiet --local --no-rename --remove "${divert_module}.other"
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    install_divert_package 2
+fi
+
+echo 'Failing to divert it if another package has done that'
+for divert_to in "${divert_path}.distrib" "${divert_path}.other"; do
+    # The module of a package stays in place if it is this package that diverts it
+    dpkg-divert --quiet --package "${divert_package}" --divert "${divert_to}" --no-rename --add "${divert_path}"
+    for _ in 1 2; do
+        run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Cannot divert ${divert_path}, as ${divert_package} has diverted it already.
+Running depmod... done.
+
+Error! Archiving '${divert_module}' failed
+EOF
+    done
+    dpkg-divert --quiet --package "${divert_package}" --divert "${divert_to}" --no-rename --remove "${divert_path}"
+    check_divert_package 2
+
+    # It can also do that after dkms has looked. The next command must not take it for ours.
+    # shellcheck disable=SC2016
+    create_failing_command dpkg-divert '*--add*' "$(command -v dpkg-divert) --package ${divert_package} --divert ${divert_to} --no-rename --add ${divert_path}"'; kill -KILL $PPID; exit 1'
+    if PATH="${tmpdir}:${PATH}" dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+        echo >&2 'Error: the installation was not interrupted'
+        exit 1
+    fi
+    rm "${tmpdir}/dpkg-divert"
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ $(dpkg-divert --listpackage "${divert_path}") != "${divert_package}" || -e /var/lib/dkms/dkms_replace_test/original_module ]]; then
+        echo >&2 "Error: the diversion was not kept, or something was left behind"
+        exit 1
+    fi
+    dpkg-divert --quiet --package "${divert_package}" --divert "${divert_to}" --no-rename --remove "${divert_path}"
+    check_divert_package 2
+done
+
+echo 'Failing to ask dpkg for the package of the module'
+create_failing_command dpkg-query '-S*' 'exit 2'
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+dpkg-query: simulated error
+Running depmod... done.
+
+Error! Archiving '${divert_module}' failed
+EOF
+rm "${tmpdir}/dpkg-query"
+check_divert_package 2
+run_status_with_expected_output 'dkms_replace_test' << EOF
+dkms_replace_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: built
+EOF
+
+echo 'Failing to put the module of the package back'
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+archived_module="/var/lib/dkms/dkms_replace_test/original_module/${KERNEL_VER}/${KERNEL_ARCH}/dkms_test.ko${mod_compression_ext}"
+create_failing_command dpkg-divert '--listpackage*' 'exit 2'
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+dpkg-divert: simulated error
+Warning: The original module is still in ${archived_module}
+Running depmod... done.
+
+Error! Failed to uninstall dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}).
+Fix the cause shown above, then try again.
+EOF
+rm "${tmpdir}/dpkg-divert"
+echo 'not a module' > "${divert_module}"
+run_with_expected_error 6 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Finishing an uninstall that was interrupted.
+Restoring archived original module ${divert_module}
+dpkg-divert: error: rename involves overwriting '${divert_path}' with
+  different file '${divert_path}.distrib', not allowed
+Warning: The original module is still in ${archived_module}
+Running depmod... done.
+
+Error! Failed to uninstall dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}).
+Fix the cause shown above, then try again.
+EOF
+rm "${divert_module}"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Finishing an uninstall that was interrupted.
+Restoring archived original module ${divert_module}
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+check_divert_package 2
+
+echo 'Undoing an interrupted installation when there is another module in that place'
+interrupt_diverting() {
+    # shellcheck disable=SC2016
+    create_failing_command cp '*' 'kill -KILL $PPID; exit 1'
+    if PATH="${tmpdir}:${PATH}" dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+        echo >&2 'Error: the installation was not interrupted'
+        exit 1
+    fi
+    rm "${tmpdir}/cp"
+    # Now there is none
+    if [[ -e ${divert_module} || ! -e ${divert_module}.distrib ]]; then
+        echo >&2 "Error: ${divert_module} was not diverted"
+        exit 1
+    fi
+}
+interrupt_diverting
+# For example one that another DKMS package has put back
+echo 'not a module' > "${divert_module}"
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${divert_module}
+dpkg-divert: error: rename involves overwriting '${divert_path}' with
+  different file '${divert_path}.distrib', not allowed
+Warning: The original module is still in ${archived_module}
+Running depmod... done.
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+EOF
+rm "${divert_module}"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${divert_module}
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+check_divert_package 2
+
+echo 'Undoing an interrupted installation when there is nothing to install'
+cp -R /usr/src/dkms_replace_test-2.0 /usr/src/dkms_replace_test-3.0
+sed -i 's/"2.0"/"3.0"/' /usr/src/dkms_replace_test-3.0/{dkms.conf,dkms_test.c}
+echo 'BUILD_EXCLUSIVE_KERNEL="^none$"' >> /usr/src/dkms_replace_test-3.0/dkms.conf
+dkms add -m dkms_replace_test -v 3.0 > /dev/null
+interrupt_diverting
+dkms autoinstall -k "${KERNEL_VER}" > /dev/null 2>&1
+check_divert_package 2
+if [[ ! -e ${divert_module} || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${divert_module} was not restored"
+    exit 1
+fi
+dkms remove -m dkms_replace_test -v 3.0 --all > /dev/null
+rm -r /usr/src/dkms_replace_test-3.0
+
+echo 'Removing the diversion while the module is replaced'
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+dpkg-divert --quiet --package dkms --rename --remove "${divert_path}"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+check_divert_package 2
+# If the module is not back then, there is no way to tell if it is the one that is still
+# there. Our own one has to stay in place until the user has decided that.
+for state in moved replaced deleted; do
+    installed_module="/lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}"
+    if [[ ${state} = replaced ]]; then
+        export ADDON_MODULES_DIR="kernel/drivers/dkms_divert_test"
+        installed_module="${divert_module}"
+    fi
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    dpkg-divert --quiet --package dkms --no-rename --remove "${divert_path}"
+    for result in "Before uninstall, this module version was ACTIVE on this kernel.
+Deleting ${installed_module}" "Finishing an uninstall that was interrupted."; do
+        run_with_expected_error 6 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+${result}
+Cannot restore ${divert_path}, as somebody has removed its diversion, but ${divert_path}.distrib is still there.
+If that is the original module, rename it to ${divert_path}. Otherwise move it away.
+Warning: The original module is still in ${archived_module}
+Running depmod... done.
+
+Error! Failed to uninstall dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}).
+Fix the cause shown above, then try again.
+EOF
+        if [[ ! -e ${installed_module} || $(stat -c %Y "${divert_module}.distrib") != 2 ]]; then
+            echo >&2 "Error: ${installed_module} or ${divert_module}.distrib was deleted"
+            exit 1
+        fi
+    done
+    restore_warning=
+    if [[ ${state} = deleted ]]; then
+        rm "${divert_module}.distrib"
+        restore_warning="Warning: Cannot restore ${divert_path}, as it is gone. Reinstall ${divert_package} to get it back.
+"
+    else
+        mv "${divert_module}.distrib" "${divert_module}"
+    fi
+    run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Finishing an uninstall that was interrupted.
+${restore_warning}Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+    unset ADDON_MODULES_DIR
+    if [[ ${state} = deleted ]]; then
+        if [[ -e ${divert_module} ]]; then
+            echo >&2 "Error: there is another ${divert_module} now"
+            exit 1
+        fi
+        install_divert_package 2
+    fi
+    check_divert_package 2
+    if [[ -e /var/lib/dkms/dkms_replace_test/original_module ]]; then
+        echo >&2 'Error: something was left behind'
+        exit 1
+    fi
+done
+
+echo 'Keeping the module of another package that looks like a diverted one'
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+dpkg-divert --quiet --package dkms --rename --remove "${divert_path}"
+dpkg --purge "${divert_package}" > /dev/null
+install_divert_package 3 .distrib
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if ! output=$(dpkg --verify "${divert_package}-other" 2>&1) || [[ ${output} || -e ${divert_module} ]]; then
+    echo >&2 "Error: ${divert_module}.distrib is not intact, or was copied"
+    echo "${output}" >&2
+    exit 1
+fi
+dpkg --purge "${divert_package}-other" > /dev/null
+install_divert_package 2
+
+echo 'Keeping a diversion that has another destination now'
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+dpkg-divert --quiet --package dkms --rename --remove "${divert_path}"
+dpkg-divert --quiet --package dkms --divert "${divert_path}.other" --rename --add "${divert_path}"
+echo 'not a module' > "${divert_module}.distrib"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+check_divert_package 2
+if [[ $(dpkg-divert --truename "${divert_path}") != "${divert_path}.other" || -e ${divert_module} ||
+      $(cat "${divert_module}.distrib") != 'not a module' ]]; then
+    echo >&2 "Error: the diversion or ${divert_module}.distrib was not kept"
+    exit 1
+fi
+rm "${divert_module}.distrib"
+dpkg-divert --quiet --package dkms --divert "${divert_path}.other" --rename --remove "${divert_path}"
+check_divert_package 2
+
+echo 'Replacing a module that is in the place of a diverted one'
+# For example the one from another DKMS package
+dpkg-divert --quiet --package dkms --rename --add "${divert_path}"
+cp "${tmpdir}/dkms_divert_test.ko" "${divert_module}"
+touch -d '@3' "${divert_module}"
+export ADDON_MODULES_DIR="kernel/drivers/dkms_divert_test"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Installing ${divert_module}
+Running depmod... done.
+EOF
+check_divert_package 2
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting ${divert_module}
+Restoring archived original module ${divert_module}
+Running depmod... done.
+EOF
+unset ADDON_MODULES_DIR
+check_divert_package 2
+if [[ $(stat -c %Y "${divert_module}") != 3 ]]; then
+    echo >&2 "Error: ${divert_module} is not the one that was replaced"
+    exit 1
+fi
+rm "${divert_module}"
+dpkg-divert --quiet --package dkms --rename --remove "${divert_path}"
+check_divert_package 2
+
+echo 'Removing the package while its module is replaced'
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+dpkg --purge "${divert_package}" > /dev/null
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+
+divert_module="/lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}"
+
+echo 'Restoring a link to a module that only looks like a diverted one'
+mkdir -p "${divert_module%/*}"
+cp "${tmpdir}/dkms_divert_test.ko" "${tmpdir}/${divert_module##*/}.distrib"
+ln -s "${tmpdir}/${divert_module##*/}.distrib" "${divert_module}"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${divert_module}, archiving for uninstallation
+Installing ${divert_module}
+Running depmod... done.
+EOF
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(readlink "${divert_module}") != "${tmpdir}/${divert_module##*/}.distrib" ]]; then
+    echo >&2 "Error: ${divert_module} was not restored"
+    exit 1
+fi
+cmp "${tmpdir}/dkms_divert_test.ko" "${tmpdir}/${divert_module##*/}.distrib"
+rm "${divert_module}" "${tmpdir}/${divert_module##*/}.distrib"
+
+echo 'Keeping a module of the package that is identical to the built one'
+cp "/var/lib/dkms/dkms_replace_test/2.0/${KERNEL_VER}/${KERNEL_ARCH}/module/${divert_module##*/}" "${tmpdir}/dkms_divert_test.ko"
+install_divert_package 3
+divert_path=$(readlink -f "${divert_module%/*}")/${divert_module##*/}
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module ${divert_module} already installed at version 2.0, override by specifying --force
+
+Error! Installation aborted.
+EOF
+check_divert_package 3
+
+echo 'Keeping it if it was installed after an older version was interrupted'
+# Older versions did not write down which modules they copied
+mkdir -p "${archived_module%/*}"
+echo "${divert_module}" > "${archived_module}.origin"
+touch -d '1 minute ago' "${archived_module}.origin"
+divert_version=$(date +%s)
+install_divert_package "${divert_version}"
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+
+Error! An earlier install of dkms_replace_test was interrupted. It may have left these modules behind:
+${divert_module}
+Delete them if it did, and try again. If they are from something else, specify --force to keep them.
+EOF
+check_divert_package "${divert_version}"
+run_with_expected_output dkms install --force -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Running depmod... done.
+Found pre-existing ${divert_module}, archiving for uninstallation
+Installing ${divert_module}
+Running depmod... done.
+EOF
+check_divert_package "${divert_version}"
+
+echo 'Keeping it if the uninstallation is interrupted when it is back'
+# shellcheck disable=SC2016
+create_failing_command dpkg-divert '*--remove*' "$(command -v dpkg-divert)"' "$@"; kill -KILL $PPID; exit 1'
+rm "${divert_module}"
+if PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+    echo >&2 'Error: the uninstallation was not interrupted'
+    exit 1
+fi
+rm "${tmpdir}/dpkg-divert"
+dkms remove -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+check_divert_package "${divert_version}"
+dpkg --purge "${divert_package}" > /dev/null
+if ! output=$(dpkg-divert --list '*/dkms_test.ko*' 2>&1) || [[ ${output} ]]; then
+    echo >&2 'Error: a diversion was left behind'
+    echo "${output}" >&2
+    exit 1
+fi
+
+rm -f "${tmpdir}/dkms_divert_test.ko"
+remove_module_source_tree /usr/src/dkms_replace_test-2.0
+
+echo 'Checking that the environment is clean again'
+check_no_dkms_test
+
+fi  # divert tests
+
 if [[ ! $only || $only = replace ]]; then
 
 ############################################################################

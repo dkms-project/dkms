@@ -2050,16 +2050,111 @@ copy_module()
     return 1
 }
 
+# Search for a file in the .deb packages and diversions. This prints nothing if there
+# is none, and fails if dpkg cannot tell.
+search_packages()
+{
+    # $1 = path or pattern
+    local output
+    output=$(LC_ALL=C dpkg-query -S "$1" 2>&1)
+    case $? in
+        0)  echo "$output"
+            ;;
+        1)  # Nothing was found
+            ;;
+        *)  echo "$output" >&2
+            return 1
+            ;;
+    esac
+}
+
+# Print the path that dpkg knows a file by, if it is from a .deb package.
+# Fails if dpkg cannot tell whether it is.
+packaged_path()
+{
+    # $1 = file
+    local path
+    local real_dir
+    local found
+    local diverted_by
+    local packaged=""
+    command -v dpkg-divert >/dev/null || return 0
+    # The package may have it in /usr/lib/modules
+    real_dir=$(readlink -f "${1%/*}") || return 1
+    for path in "$1" "$real_dir/${1##*/}"; do
+        # It may be diverted already, for example for another DKMS module. What is in
+        # its place now is not from the package then.
+        diverted_by=$(dpkg-divert --listpackage "$path") || return 1
+        case $diverted_by in
+            dkms|LOCAL) return 0 ;;
+            "") ;;
+            *)  # There can only be one diversion
+                echo "Cannot divert $path, as $diverted_by has diverted it already." >&2
+                return 1
+                ;;
+        esac
+        found=$(search_packages "$path") || return 1
+        [[ ! $found || $packaged ]] || packaged=$path
+    done
+    [[ ! $packaged ]] || echo "$packaged"
+}
+
+# Print which package or diversion has <module>.distrib, other than the one that dkms has
+# created. dpkg only prevents this for the same path, but not if it is in /lib/modules
+# for one of them, and in /usr/lib/modules for the other one.
+find_other_owner()
+{
+    # $1 = path that the module is diverted from
+    local found
+    local line
+    local path
+    found=$(search_packages "*/${1##*/}.distrib") || return 1
+    while IFS= read -r line; do
+        # For a diversion, there is a line for each of its paths
+        path=${line#*: }
+        [[ ${path##*/} = "${1##*/}.distrib" && ${path%/*} -ef ${1%/*} ]] || continue
+        [[ $line != "diversion by dkms to: $1.distrib" ]] || continue
+        echo "$line"
+        return
+    done <<< "$found"
+}
+
 # Save a pre-existing module, and remember where it was. It stays in place until
 # the new one is there, as something else can happen if this gets interrupted.
+# A module from a .deb package gets diverted right away. Otherwise the package
+# looks damaged, and an upgrade of it would not update the archived module.
 archive_module()
 {
     # $1 = module
     # $2 = directory to archive it to
+    local path
+    local owner
     local -r archived="$2/${1##*/}"
-    # Write down the location first, that can fail if the disk is full. If this
+    path=$(packaged_path "$1") || return 1
+    # dpkg-divert would refuse this, too. But if it got killed, restore_module()
+    # would take this file for the module.
+    if [[ $path && ( -e $path.distrib || -L $path.distrib ) ]]; then
+        echo "Cannot divert $path, as $path.distrib exists already." >&2
+        return 1
+    fi
+    if [[ $path ]]; then
+        owner=$(find_other_owner "$path") || return 1
+        if [[ $owner ]]; then
+            echo "Cannot divert $path, as $path.distrib belongs to something else:" >&2
+            echo "$owner" >&2
+            return 1
+        fi
+    fi
+    # Write down the location first, that can fail if the disk is full. If the
+    # module gets diverted, the second line is its path in the package. If this
     # fails, undo_install() deletes what is there.
-    mkdir -p "$2" && echo "$1" > "$archived.origin" && copy_module "$1" "$archived"
+    mkdir -p "$2" && printf '%s\n' "$1" ${path:+"$path"} > "$archived.origin" || return 1
+    if [[ $path ]]; then
+        ln -sf "$path.distrib" "$archived" && \
+            dpkg-divert --quiet --package dkms --rename --add "$path"
+    else
+        copy_module "$1" "$archived"
+    fi
 }
 
 # Print the path of a module without links in its directory. The configured one can
@@ -2078,12 +2173,52 @@ restore_module()
 {
     # $1 = archived module
     # $2 = original location
+    # $3 = path that it is diverted from, if it is
     # our_modules = real paths where our own modules still are, set by the caller
     # replaced_originals = archived modules that cannot be put back
     # temporary = see copy_module()
     local link
     local current
     local -r real_path=$(real_path "$2")
+    local diverted_by
+    local diverted_to
+    local owner
+    if [[ $3 ]]; then
+        diverted_by=$(dpkg-divert --listpackage "$3") && diverted_to=$(dpkg-divert --truename "$3") || return 1
+        # The diversion of another package can have the same destination, and there can
+        # be another one of ours by now. Neither of them has the module from $1.
+        if [[ $diverted_by = dkms && $diverted_to = "$3.distrib" ]]; then
+            # The package may have been removed in the meantime
+            if [[ -e $3.distrib || -L $3.distrib ]]; then
+                owner=$(find_other_owner "$3") || return 1
+                if [[ $owner ]]; then
+                    echo "Cannot restore $3, as $3.distrib belongs to something else now:" >&2
+                    echo "$owner" >&2
+                    return 1
+                fi
+                echo "Restoring archived original module $2"
+            fi
+            # dpkg-divert fails if there is another module in its place
+            [[ ! ${our_modules[$real_path]} ]] || rm -f "$2" || return 1
+            dpkg-divert --quiet --package dkms --divert "$3.distrib" --rename --remove "$3" || return 1
+            our_modules[$real_path]=""
+        elif [[ ! $diverted_by ]] && [[ ${our_modules[$real_path]} || ( ! -e $2 && ! -L $2 ) ]]; then
+            # Somebody has removed the diversion, but the module is not back
+            if [[ -e $3.distrib || -L $3.distrib ]]; then
+                owner=$(find_other_owner "$3") || return 1
+                if [[ ! $owner ]]; then
+                    echo "Cannot restore $3, as somebody has removed its diversion, but $3.distrib is still there." >&2
+                    echo "If that is the original module, rename it to $3. Otherwise move it away." >&2
+                    return 1
+                fi
+            fi
+            owner=$(search_packages "$3") || return 1
+            [[ ! $owner ]] || warn "Cannot restore $3, as it is gone. Reinstall ${owner%%: *} to get it back."
+        fi
+        # What is there now is from the package
+        rm -f "$1" "$1.origin"
+        return
+    fi
     link=$(link_target "$1") || return 1
     current=$(link_target "$2") || return 1
     rm -f "$2.dkms-new-$temporary" || return 1
@@ -2115,6 +2250,7 @@ restore_original_modules()
     local original_location
     local origin_files
     local link
+    local diverted
     local -A original_locations=()
     local -a others=()
     local -a replacing=()
@@ -2155,7 +2291,9 @@ restore_original_modules()
             continue
         fi
         if is_in_install_tree "$original_location" "$1"; then
-            if ! restore_module "$original_module" "$original_location"; then
+            # archive_module() has written this down if the module was diverted
+            diverted=$(sed -n 2p "$origin_file") || return 1
+            if ! restore_module "$original_module" "$original_location" "$diverted"; then
                 warn "The original module is still in $original_module"
                 return 1
             fi
