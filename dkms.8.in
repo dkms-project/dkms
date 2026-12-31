@@ -170,6 +170,9 @@ Uninstalls an installed module/module\-version combo from the kernel/arch passed
 current kernel if the -k option was not passed. Use the
 .B \-\-all
 option in order to uninstall all instances for every kernel at once.
+If the installed file has changed, dkms compares its version and srcversion
+with the built module. If neither field is present, the files must be identical.
+Signing such a module after installation can therefore leave it in place.
 After uninstall completion, the driver will be left in the built state.
 To completely remove a driver, the remove action should be utilized.
 .PP

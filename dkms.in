@@ -1129,6 +1129,10 @@ get_module_verinfo(){
     local srcver
     local checksum
     local vals
+    local info
+    local status
+    info=$(modinfo "$1")
+    status=$?
     vals=
     while read -ra vals; do
         [[ ${#vals[@]} -eq 0 ]] && continue
@@ -1141,11 +1145,13 @@ get_module_verinfo(){
                 srcver="${vals[1]}"
                 ;;
         esac
-    done <<< "$(modinfo "$1")"
+    done <<< "$info"
 
     echo -E "${ver}"
     # Use obsolete checksum info if srcversion is not available
     echo -E "${srcver:-$checksum}"
+    # Without this, a module that cannot be read seems to have no version
+    return "$status"
 }
 
 # Compare two modules' version
@@ -2393,6 +2399,7 @@ do_install()
     local -r lib_tree="$install_tree/$kernelver"
     local -r original_module_backup_dir="$dkms_tree/$module/original_module/$kernelver/$arch"
     local -r active_link="$dkms_tree/$module/kernel-$kernelver-$arch"
+    local -r installed_list="$base_dir/.installed_modules"
     local count
     local index
     local symlink
@@ -2644,6 +2651,10 @@ do_install()
         rm -f "$archived_module" || abort_install "$kernelver" "$arch" "Deleting '$archived_module' failed"
     done
 
+    # Keep the list of what was installed, do_uninstall() must not remove anything else
+    sed '/^temporary /d; /^- /d' "$original_module_backup_dir/.installing" > "$installed_list" || \
+        abort_install "$kernelver" "$arch" "Cannot write to $installed_list"
+
     # Create the kernel-<kernelver> symlink to designate this version as active
     rm -f "$active_link"
     ln -s "$module_version/$kernelver/$arch" "$active_link" || \
@@ -2684,6 +2695,54 @@ do_install()
     check_and_rebuild_dependent_modules "${kernelver[0]}" "${arch[0]}"
 }
 
+# Find a module that do_install() has recorded in .installed_modules. If there is
+# another one in its place now, that is not ours. The file itself may be different,
+# as modules can be signed or stripped after they were installed. But if either of them
+# is a link, it has to be the recorded one, no matter where it leads. Without a record,
+# it has to lead to the module that was built for the active version. Do not look for a
+# module next to it with a different compression suffix, that can be from a package.
+# This prints nothing if it is not there anymore, and fails if that cannot be read.
+find_recorded_module()
+{
+    # $1 = module
+    # $2 = kernel version
+    # $3 = arch
+    # $4 = recorded path
+    # $5 = recorded id, or "older" if it was installed by a version that has no record
+    local id
+    local link
+    local active
+    local name
+    local built
+    local built_version
+    local version
+    is_in_install_tree "$4" "$2" && [[ -f $4 || -L $4 ]] || return 0
+    # Only this is an error, see above
+    id=$(file_id "$4") && link=$(link_target "$4") || return 1
+    if [[ $id = "$5" ]]; then
+        echo "$4"
+        return
+    fi
+    if [[ $link && $5 = older ]]; then
+        active=$(readlink "$dkms_tree/$1/kernel-$2-$3") || return 1
+        [[ $link != "$dkms_tree/$1/$active/module/${4##*/}" ]] || echo "$4"
+        return 0
+    fi
+    [[ ! $link && $5 != *:link:* ]] || return 0
+    name=${4##*/}
+    name=${name%"$module_uncompressed_suffix"*}
+    built=$(compressed_or_uncompressed "$dkms_tree/$1/kernel-$2-$3/module" "$name")
+    # Read each of them only once. If that fails, it does not tell anything.
+    [[ $built ]] && built_version=$(get_module_verinfo "$built" 2>/dev/null) && \
+        version=$(get_module_verinfo "$4" 2>/dev/null) || return 0
+    # Without either field even unrelated modules have the same version.
+    if [[ ! $version && ! $built_version ]]; then
+        cmp -s "$built" "$4" && echo "$4"
+        return 0
+    fi
+    [[ $version != "$built_version" ]] || echo "$4"
+}
+
 # List each kernel object that has been installed for a particular module.
 list_each_installed_module()
 {
@@ -2692,7 +2751,15 @@ list_each_installed_module()
     # $3 = arch
     local count
     local real_dest_module_location
+    local id
     local mod
+    local -r installed_list="$dkms_tree/$1/kernel-$2-$3/.installed_modules"
+    if [[ -f $installed_list ]]; then
+        while read -r id mod; do
+            find_recorded_module "$1" "$2" "$3" "$mod" "$id"
+        done < "$installed_list"
+        return
+    fi
     for ((count=0; count < num_modules; count++)); do
         real_dest_module_location="$(find_actual_dest_module_location "$1" "$count" "$2" "$3")"
         mod=$(compressed_or_uncompressed "$install_tree/$2${real_dest_module_location}" "${dest_module_name[$count]}")
@@ -2749,8 +2816,16 @@ maybe_add_module() (
 )
 
 maybe_build_module() (
+    local -r installed_list="$dkms_tree/$1/$2/$3/$4/.installed_modules"
+    local recorded=""
+    local installed
     is_module_built "$1" "$2" "$3" "$4" && {
         if [[ "$force" = "true" ]]; then
+            # It can be installed, and then it still has to be uninstalled later on
+            if [[ -f $installed_list ]]; then
+                installed=$(cat "$installed_list") || return 1
+                recorded="yes"
+            fi
             do_unbuild "$3" "$4"
         else
             echo "Module $1/$2 already built for kernel $3 ($4), skip." \
@@ -2758,7 +2833,10 @@ maybe_build_module() (
             return 0
         fi
     }
-    module="$1" module_version="$2" kernelver="$3" arch="$4" do_build
+    module="$1" module_version="$2" kernelver="$3" arch="$4" do_build || return
+    if [[ $recorded ]]; then
+        { [[ ! $installed ]] || printf '%s\n' "$installed"; } > "$installed_list"
+    fi
 )
 
 maybe_install_module() (
@@ -2852,19 +2930,34 @@ do_uninstall()
     # $2 = arch
 
     local -r original_module_backup_dir="$dkms_tree/$module/original_module/$1/$2"
+    local -r installed_list="$dkms_tree/$module/$module_version/$1/$2/.installed_modules"
 
     echo "Module $module/$module_version for kernel $1 ($2):"
 
-    # Read the conf file
+    # Read the conf file. It can be gone: if a package gets upgraded, dpkg deletes the
+    # source even if dkms remove has failed. The list of the modules is enough then.
     set_module_suffix "$1"
-    read_conf_or_die "$1" "$2"
+    if [[ ! -e $dkms_tree/$module/$module_version/source/dkms.conf && \
+          ( -f $installed_list || $(get_unfinished_uninstall "$1" "$2") = "$module_version" ) ]]; then
+        num_modules=0
+        post_remove=""
+    else
+        read_conf_or_die "$1" "$2"
+    fi
 
     # If kernel-<kernelver> symlink points to this module, check for original_module and put it back
     local kernel_symlink
     local real_dest_module_location
     local origmod
+    local count
+    local m
     local installed
+    local found
     local id
+    local line
+    local origin_files
+    local original_location
+    local -a recorded=()
     local undo="yes"
     kernel_symlink=$(readlink -f "$dkms_tree/$module/kernel-$1-$2")
     if [[ $kernel_symlink = $dkms_tree/$module/$module_version/$1/$2 ]]; then
@@ -2885,34 +2978,67 @@ do_uninstall()
                echo "uninstall $module_version" > "$original_module_backup_dir/.installing"; }; then
             die 6 "Cannot write to $original_module_backup_dir"
         fi
+        # Modules archived by older dkms versions have no .origin, or an empty one
+        # if the disk was full
         for ((count=0; count < num_modules; count++)); do
-            local m
-            m=${dest_module_name[$count]}
-
-            # Modules archived by older dkms versions have no .origin, or an
-            # empty one if the disk was full
-            origmod=$(compressed_or_uncompressed "$original_module_backup_dir" "$m")
+            origmod=$(compressed_or_uncompressed "$original_module_backup_dir" "${dest_module_name[$count]}")
             [[ ! $origmod || -s $origmod.origin ]] || \
                 echo "$install_tree/$1${DEST_MODULE_LOCATION[$count]}/${origmod##*/}" > "$origmod.origin" || \
                 die 6 "Cannot write to $original_module_backup_dir"
+        done
 
-            # An older version may have archived a link that it had installed here
-            echo "older $(get_install_path "$count" "$1" "$2")" >> "$original_module_backup_dir/.installing" || \
-                die 6 "Cannot write to $original_module_backup_dir"
-
-            real_dest_module_location="$(find_actual_dest_module_location "$module" "$count" "$1" "$2")"
-
-            if [[ ${real_dest_module_location} ]]; then
-                echo "Deleting $install_tree/$1${real_dest_module_location}/$m$module_suffix"
-                for installed in "${install_tree:?}/$1${real_dest_module_location}/$m$module_uncompressed_suffix"*; do
-                    [[ -e $installed || -L $installed ]] || continue
-                    id=$(file_id "$installed") || die 6 "Cannot read $installed"
-                    echo "$id $installed" >> "$original_module_backup_dir/.installing" || \
-                        die 6 "Cannot write to $original_module_backup_dir"
-                done
+        # Remove the modules recorded by do_install(). A dkms version that did not
+        # record them has left just dkms.conf, which only tells what might have
+        # been installed.
+        if [[ -f $installed_list ]]; then
+            readarray -t recorded < "$installed_list" || die 6 "Cannot read $installed_list"
+        else
+            origin_files=$(find "$original_module_backup_dir" -name '*.origin') || \
+                die 6 "Cannot read $original_module_backup_dir"
+            for ((count=0; count < num_modules; count++)); do
+                # It may also have archived a link that it had installed here
+                echo "older $(get_install_path "$count" "$1" "$2")" >> "$original_module_backup_dir/.installing" || \
+                    die 6 "Cannot write to $original_module_backup_dir"
+                real_dest_module_location=$(find_actual_dest_module_location "$module" "$count" "$1" "$2")
+                installed=""
+                [[ $real_dest_module_location ]] && \
+                    installed=$(compressed_or_uncompressed "$install_tree/$1$real_dest_module_location" "${dest_module_name[$count]}")
+                [[ $installed ]] || installed=$(get_install_path "$count" "$1" "$2")
+                # If such a version got interrupted when it uninstalled this, the
+                # original module may be back, with only the .origin left
+                while IFS= read -r origmod; do
+                    [[ $origmod && ! -e ${origmod%.origin} && ! -L ${origmod%.origin} ]] || continue
+                    original_location=$(head -n 1 "$origmod") || die 6 "Cannot read $origmod"
+                    [[ $(real_path "$original_location") != "$(real_path "$installed")" ]] || installed=""
+                done <<< "$origin_files"
+                [[ ! $installed ]] || recorded+=("older $installed")
+            done
+        fi
+        for line in "${recorded[@]}"; do
+            [[ $line = *" /"* ]] || continue
+            installed=${line#* }
+            # If another DKMS package has archived ours, it can put it back while
+            # this is interrupted. So also write it down if it is not there now.
+            found=$(find_recorded_module "$module" "$1" "$2" "$installed" "${line%% *}") || \
+                die 6 "Cannot read $installed"
+            if [[ $found ]]; then
+                echo "Deleting $installed"
+                id=$(file_id "$installed") || die 6 "Cannot read $installed"
+                [[ $line = "$id $installed" ]] || line+=$'\n'"$id $installed"
             else
-                echo "Module $m$module_suffix was not found within $install_tree/$1/"
+                if [[ -e $installed || -L $installed ]]; then
+                    echo "Keeping $installed, as it cannot be identified as ours."
+                else
+                    echo "Module ${installed##*/} was not found within $install_tree/$1/"
+                fi
+                for m in "${installed%"$module_uncompressed_suffix"*}$module_uncompressed_suffix"{,.gz,.xz,.zst}; do
+                    [[ $m != "$installed" && -f $m ]] || continue
+                    warn "There is still $m, which was not installed by $module/$module_version." \
+                        "It may be the one that gets loaded. If it is the same module, for example decompressed, delete it."
+                done
             fi
+            echo "$line" >> "$original_module_backup_dir/.installing" || \
+                die 6 "Cannot write to $original_module_backup_dir"
         done
 
         # From now on, the module is not installed anymore, but only has to be
@@ -2933,6 +3059,7 @@ do_uninstall()
         die 6 "Failed to uninstall $module/$module_version for kernel $1 ($2)." \
             "Fix the cause shown above, then try again."
     fi
+    [[ ! $undo ]] || rm -f "$installed_list"
 
     # Run the post_remove script
     run_build_script post_remove "$post_remove"
