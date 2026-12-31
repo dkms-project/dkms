@@ -2750,7 +2750,6 @@ list_each_installed_module()
     # $2 = kernel version
     # $3 = arch
     local count
-    local real_dest_module_location
     local id
     local mod
     local -r installed_list="$dkms_tree/$1/kernel-$2-$3/.installed_modules"
@@ -2761,9 +2760,8 @@ list_each_installed_module()
         return
     fi
     for ((count=0; count < num_modules; count++)); do
-        real_dest_module_location="$(find_actual_dest_module_location "$1" "$count" "$2" "$3")"
-        mod=$(compressed_or_uncompressed "$install_tree/$2${real_dest_module_location}" "${dest_module_name[$count]}")
-        echo "$mod"
+        mod=$(find_actual_dest_module_location "$1" "$count" "$2" "$3")
+        [[ ! $mod ]] || find_recorded_module "$1" "$2" "$3" "$mod" older
     done
 }
 
@@ -2914,11 +2912,19 @@ find_actual_dest_module_location()
     dkms_owned=$(compressed_or_uncompressed "${dkms_tree}/${module}/kernel-${kernelver}-${arch}/module" "${dest_module_name[$count]}")
 
     for l in $locations; do
-        installed=$(compressed_or_uncompressed "${install_tree}/${kernelver}${l}" "${dest_module_name[${count}]}")
-        if [[ $installed ]] && compare_module_version "${dkms_owned}" "${installed}" &>/dev/null; then
-            echo "${l}"
-            return 0
+        # It has the same name as in the dkms tree. One with a different
+        # compression suffix can be from a package.
+        installed="$install_tree/$kernelver$l/${dkms_owned##*/}"
+        [[ $dkms_owned && -f $installed ]] || continue
+        if [[ $l = "${dest_module_location[$count]}" ]]; then
+            compare_module_version "${dkms_owned}" "${installed}" &>/dev/null || continue
+        else
+            # DEST_MODULE_LOCATION as written in dkms.conf is often where the
+            # kernel package has its own module of the same name and version
+            diff "${dkms_owned}" "${installed}" &>/dev/null || continue
         fi
+        echo "$installed"
+        return 0
     done
 
 }
@@ -2947,7 +2953,6 @@ do_uninstall()
 
     # If kernel-<kernelver> symlink points to this module, check for original_module and put it back
     local kernel_symlink
-    local real_dest_module_location
     local origmod
     local count
     local m
@@ -2999,10 +3004,7 @@ do_uninstall()
                 # It may also have archived a link that it had installed here
                 echo "older $(get_install_path "$count" "$1" "$2")" >> "$original_module_backup_dir/.installing" || \
                     die 6 "Cannot write to $original_module_backup_dir"
-                real_dest_module_location=$(find_actual_dest_module_location "$module" "$count" "$1" "$2")
-                installed=""
-                [[ $real_dest_module_location ]] && \
-                    installed=$(compressed_or_uncompressed "$install_tree/$1$real_dest_module_location" "${dest_module_name[$count]}")
+                installed=$(find_actual_dest_module_location "$module" "$count" "$1" "$2")
                 [[ $installed ]] || installed=$(get_install_path "$count" "$1" "$2")
                 # If such a version got interrupted when it uninstalled this, the
                 # original module may be back, with only the .origin left
@@ -3339,8 +3341,7 @@ module_status_built_extra() (
             echo -n " (Built modules are missing in the kernel modules folder)"
             break
         elif _is_module_installed "$@"; then
-            real_dest="$(find_actual_dest_module_location "$1" $count "$3" "$4")"
-            real_dest_mod=$(compressed_or_uncompressed "$install_tree/$3${real_dest}" "${dest_module_name[$count]}")
+            real_dest_mod=$(find_actual_dest_module_location "$1" $count "$3" "$4")
             if ! diff -q "$tree_mod" "$real_dest_mod" >/dev/null 2>&1; then
                 echo -n " (Differences between built and installed modules)"
                 break
