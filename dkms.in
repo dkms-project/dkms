@@ -56,7 +56,10 @@
 # 6: prepare_build(): Application of patch ... failed.
 # 6: install: You cannot install a module onto a non-existent kernel.
 # 6: install: Installation aborted.
+# 6: install: Cannot undo a previous install that is incomplete.
+# 6: install: Archiving/Copying/Deleting/Creating ... failed. Module rolled back to built state.
 # 6: install: Install Failed (depmod problems). Module rolled back to built state.
+# 6: uninstall: Failed to uninstall ... for kernel ...
 # 6: make_tarball(): Modules must already be in the built state before using mktarball.
 # 6: make_tarball(): Failed to make tarball.
 # 7: load_tarball(): No valid dkms.conf in dkms_source_tree or dkms_binaries_only.
@@ -143,6 +146,9 @@ on_exit()
 
     [[ $make_tarball_rm_temp_dir_name ]] && eval "$make_tarball_rm_temp_dir_name"
     [[ $load_tarball_rm_temp_dir_name ]] && eval "$load_tarball_rm_temp_dir_name"
+    # After a signal, the command that this was running can still be there. It keeps the
+    # lock until it is done.
+    [[ $j ]] || unlock_dkms
 
     exit $exitcode_on_exit
 }
@@ -178,6 +184,15 @@ invoke_command()
 
     if [[ $cmd_mode == background && ! $verbose && $package_name != dkms*_test ]]; then
         while true ; do
+            # This loop goes on if dkms gets killed, so it must not keep the lock. That
+            # can also be one that dkms has inherited, see is_own_lock().
+            [[ ! $lock_fd ]] || exec {lock_fd}<&-
+            lock_fd=""
+            for fd in /proc/self/fd/*; do
+                [[ $fd -ef /run/dkms.lock ]] || continue
+                fd=${fd##*/}
+                exec {fd}<&-
+            done
             # sleep survives the kill of the loop, keep it off the caller's output
             sleep 3 &>/dev/null
             echo -n "."
@@ -473,9 +488,9 @@ do_depmod()
         return
     fi
     if [[ -f /boot/System.map-$1 ]]; then
-        depmod -a "$1" -F "/boot/System.map-$1"
+        depmod -a "$1" -F "/boot/System.map-$1" || return
     else
-        depmod -a "$1"
+        depmod -a "$1" || return
     fi
     if [[ -f $install_tree/$1/modules.dep && ! -s $install_tree/$1/modules.dep ]]; then
         # if modules.dep is empty, we just removed the last kernel module from
@@ -484,6 +499,123 @@ do_depmod()
         rmdir --ignore-fail-on-non-empty "${install_tree:?}/$1"
         [[ -d $install_tree/$1 ]] || echo "removed directory $install_tree/$1"
     fi
+}
+
+# Only let one dkms command at a time change anything. Everything that a command finds
+# out, for example which version is installed, then stays true until it quits. And an
+# install that is still running does not look like one that got interrupted.
+lock_dkms()
+{
+    local -r lock_file="/run/dkms.lock"
+    local waiting=""
+    command -v flock > /dev/null || return 0
+    # Nobody but root can open this file, or any user could keep dkms waiting
+    if ! { (umask 077; : >> "$lock_file") && exec {lock_fd}<> "$lock_file"; } 2>/dev/null; then
+        lock_fd=""
+        # Other users can only have a DKMS tree of their own
+        [[ ! -d /run || $(id -u) != 0 ]] || warn "Cannot open $lock_file." \
+            "Do not run another dkms command until this one is done."
+        return 0
+    fi
+    until flock -n "$lock_fd"; do
+        [[ $? = 1 ]] || die 1 "Cannot lock $lock_file"
+        if is_own_lock "$lock_file"; then
+            exec {lock_fd}<&-
+            lock_fd=""
+            return 0
+        fi
+        [[ $waiting ]] || echo "Waiting for another dkms process."
+        waiting="yes"
+        # Do not let flock wait, as the answer of is_own_lock() can change
+        sleep 1
+    done
+    # If this fails, for example because the disk is full, is_own_lock() still works for
+    # everything that this dkms waits for
+    { echo "$$" > "$lock_file"; } 2>/dev/null || true
+}
+
+# Check if a process has the lock. It can also just have the file open, for example
+# because it waits for the lock.
+has_lock()
+{
+    # $1 = lock file
+    # $2 = pid
+    local fd
+    for fd in "/proc/$2/fd/"*; do
+        [[ $fd -ef $1 ]] || continue
+        ! grep -qs "^lock:.*FLOCK *ADVISORY *WRITE" "/proc/$2/fdinfo/${fd##*/}" || return 0
+    done
+    return 1
+}
+
+# Check if the lock is not going to be released before this command is done. For
+# example, the script of a package can run dkms again, and the first dkms waits for it.
+is_own_lock()
+{
+    # $1 = lock file
+    # If a script replaces itself with dkms (exec), this is the process that inherits
+    # the lock, and none of the parents may have it
+    local pid="$$"
+    local owner=""
+    local inherited=""
+    local fd
+    # Try with a file that nobody else has locked if /proc shows this. It is not mounted
+    # in some containers, and before Linux 4.1 it did not.
+    { exec {fd}< "/proc/$$/status" && flock -sn "$fd" && grep -q "^lock:.*FLOCK" "/proc/$$/fdinfo/$fd"; } 2>/dev/null || \
+        die 1 "Another dkms process is running." \
+            "Cannot find out if it waits for this one, as /proc does not show who has a lock."
+    exec {fd}<&-
+    read -r owner < "$1"
+    # If it was not dkms that has locked it, there can be anything in this file
+    [[ $owner =~ ^[1-9][0-9]*$ ]] || owner=""
+    while [[ $pid && $pid != 0 ]]; do
+        if has_lock "$1" "$pid"; then
+            [[ $pid != "$owner" ]] || return 0
+            inherited="yes"
+        fi
+        pid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null)
+    done
+    # The commands that dkms runs inherit the lock. If dkms got killed, they keep it.
+    # Otherwise this one was left behind by a script, and nobody waits for it.
+    [[ $inherited ]] && ! has_lock "$1" "$owner"
+}
+
+# The commands that dkms runs inherit the lock. So if dkms gets killed, it is only gone
+# once they have quit. But if dkms is done, it must not depend on something that a
+# script or a build has left running in the background.
+unlock_dkms()
+{
+    [[ $lock_fd ]] || return 0
+    flock -u "$lock_fd" 2>/dev/null
+    exec {lock_fd}<&-
+    lock_fd=""
+}
+
+# Run depmod. Before the modules of a kernel are changed, a file is created to mark
+# that this has to be done. So it is not forgotten if dkms gets interrupted.
+run_depmod()
+{
+    # $1 = kernel version
+    # $2 = arch
+    invoke_command "do_depmod $1" "Running depmod" '' background || return
+    # If this fails, it just runs once more
+    rm -f "${dkms_tree:?}/depmod-pending-$1-$2" || true
+}
+
+# Run depmod if an earlier dkms command was interrupted before it had done that
+run_pending_depmod()
+{
+    # $1 = kernel version
+    # $2 = arch
+    depmod_is_done "$1" "$2" || run_depmod "$1" "$2"
+}
+
+# Fail if depmod still has to run, for example because it has just failed
+depmod_is_done()
+{
+    # $1 = kernel version
+    # $2 = arch
+    [[ $delayed_depmod || ! -f $dkms_tree/depmod-pending-$1-$2 ]]
 }
 
 # Grab distro information from os-release.
@@ -761,6 +893,11 @@ read_conf() {
 
         # Override location for specific distributions
         dest_module_location[index]="$(override_dest_module_location "${dest_module_location[index]}")"
+        # The paths get compared, so write them the same way everywhere
+        while [[ ${dest_module_location[index]} = *//* ]]; do
+            dest_module_location[index]=${dest_module_location[index]//\/\///}
+        done
+        dest_module_location[index]=${dest_module_location[index]%/}
 
         # Fail if bad DEST_MODULE_LOCATION
         case ${DEST_MODULE_LOCATION[$index]} in
@@ -992,6 +1129,10 @@ get_module_verinfo(){
     local srcver
     local checksum
     local vals
+    local info
+    local status
+    info=$(modinfo "$1")
+    status=$?
     vals=
     while read -ra vals; do
         [[ ${#vals[@]} -eq 0 ]] && continue
@@ -1004,11 +1145,13 @@ get_module_verinfo(){
                 srcver="${vals[1]}"
                 ;;
         esac
-    done <<< "$(modinfo "$1")"
+    done <<< "$info"
 
     echo -E "${ver}"
     # Use obsolete checksum info if srcversion is not available
     echo -E "${srcver:-$checksum}"
+    # Without this, a module that cannot be read seems to have no version
+    return "$status"
 }
 
 # Compare two modules' version
@@ -1844,12 +1987,548 @@ force_installation()
     return 1
 }
 
+# Print where do_install() puts a module: it keeps the file name from the dkms
+# tree. One next to it with a different compression suffix is from somebody else.
+get_install_path()
+{
+    # $1 = module number
+    # $2 = kernel version
+    # $3 = arch
+    local built
+    built=$(compressed_or_uncompressed "$dkms_tree/$module/$module_version/$2/$3/module" "${dest_module_name[$1]}")
+    [[ ! $built ]] || echo "$install_tree/$2${dest_module_location[$1]}/${built##*/}"
+}
+
+# Check if a path is in the module directory of a kernel. It may have been written
+# down before $install_tree was changed, for example from /lib/modules to
+# /usr/lib/modules.
+is_in_install_tree()
+{
+    # $1 = path
+    # $2 = kernel version
+    [[ $1 = *"/$2/"* && ${1%"/$2/"*} -ef $install_tree ]]
+}
+
+# With symlink_modules, the installed modules are links to the built ones. Older
+# versions did not write down what they had installed, so this is all there is to tell
+# by. Such a link has the name of the module, and leads to the same kernel. Do not use
+# this if there is a record, as anybody can create such a link.
+leads_to_built_module()
+{
+    # $1 = path of the link
+    # $2 = its target, see link_target()
+    # $3 = kernel version
+    # $4 = arch
+    local version
+    version=${2#"$dkms_tree/$module/"}
+    version=${version%"/$3/$4/module/${1##*/}"}
+    # With . or .. it leads to another place
+    [[ $version && $version != . && $version != .. && $version != */* && \
+       $2 = "$dkms_tree/$module/$version/$3/$4/module/${1##*/}" ]]
+}
+
+# Print where a link leads to, or nothing if there is something else. If this fails, it
+# must not look like that.
+link_target()
+{
+    # $1 = path
+    [[ ! -L $1 ]] || readlink "$1"
+}
+
+# Copy a module, but never leave an incomplete one if that gets interrupted. Do
+# not use a hard link: if somebody writes to the module that is in place, the
+# archived one would change, too.
+copy_module()
+{
+    # $1 = module
+    # $2 = destination, gets replaced
+    # temporary = random number that is written down in .installing already. So if this
+    # gets interrupted, undo_install() can delete what is left, but nothing else.
+    local -r copy="$2.dkms-new-$temporary"
+    CP -a "$1" "$copy" && mv -f "$copy" "$2" && return
+    rm -f "$copy"
+    return 1
+}
+
+# Search for a file in the .deb packages and diversions. This prints nothing if there
+# is none, and fails if dpkg cannot tell.
+search_packages()
+{
+    # $1 = path or pattern
+    local output
+    output=$(LC_ALL=C dpkg-query -S "$1" 2>&1)
+    case $? in
+        0)  echo "$output"
+            ;;
+        1)  # Nothing was found
+            ;;
+        *)  echo "$output" >&2
+            return 1
+            ;;
+    esac
+}
+
+# Print the path that dpkg knows a file by, if it is from a .deb package.
+# Fails if dpkg cannot tell whether it is.
+packaged_path()
+{
+    # $1 = file
+    local path
+    local real_dir
+    local found
+    local diverted_by
+    local packaged=""
+    command -v dpkg-divert >/dev/null || return 0
+    # The package may have it in /usr/lib/modules
+    real_dir=$(readlink -f "${1%/*}") || return 1
+    for path in "$1" "$real_dir/${1##*/}"; do
+        # It may be diverted already, for example for another DKMS module. What is in
+        # its place now is not from the package then.
+        diverted_by=$(dpkg-divert --listpackage "$path") || return 1
+        case $diverted_by in
+            dkms|LOCAL) return 0 ;;
+            "") ;;
+            *)  # There can only be one diversion
+                echo "Cannot divert $path, as $diverted_by has diverted it already." >&2
+                return 1
+                ;;
+        esac
+        found=$(search_packages "$path") || return 1
+        [[ ! $found || $packaged ]] || packaged=$path
+    done
+    [[ ! $packaged ]] || echo "$packaged"
+}
+
+# Print which package or diversion has <module>.distrib, other than the one that dkms has
+# created. dpkg only prevents this for the same path, but not if it is in /lib/modules
+# for one of them, and in /usr/lib/modules for the other one.
+find_other_owner()
+{
+    # $1 = path that the module is diverted from
+    local found
+    local line
+    local path
+    found=$(search_packages "*/${1##*/}.distrib") || return 1
+    while IFS= read -r line; do
+        # For a diversion, there is a line for each of its paths
+        path=${line#*: }
+        [[ ${path##*/} = "${1##*/}.distrib" && ${path%/*} -ef ${1%/*} ]] || continue
+        [[ $line != "diversion by dkms to: $1.distrib" ]] || continue
+        echo "$line"
+        return
+    done <<< "$found"
+}
+
+# Save a pre-existing module, and remember where it was. It stays in place until
+# the new one is there, as something else can happen if this gets interrupted.
+# A module from a .deb package gets diverted right away. Otherwise the package
+# looks damaged, and an upgrade of it would not update the archived module.
+archive_module()
+{
+    # $1 = module
+    # $2 = directory to archive it to
+    local path
+    local owner
+    local -r archived="$2/${1##*/}"
+    path=$(packaged_path "$1") || return 1
+    # dpkg-divert would refuse this, too. But if it got killed, restore_module()
+    # would take this file for the module.
+    if [[ $path && ( -e $path.distrib || -L $path.distrib ) ]]; then
+        echo "Cannot divert $path, as $path.distrib exists already." >&2
+        return 1
+    fi
+    if [[ $path ]]; then
+        owner=$(find_other_owner "$path") || return 1
+        if [[ $owner ]]; then
+            echo "Cannot divert $path, as $path.distrib belongs to something else:" >&2
+            echo "$owner" >&2
+            return 1
+        fi
+    fi
+    # Write down the location first, that can fail if the disk is full. If the
+    # module gets diverted, the second line is its path in the package. If this
+    # fails, undo_install() deletes what is there.
+    mkdir -p "$2" && printf '%s\n' "$1" ${path:+"$path"} > "$archived.origin" || return 1
+    if [[ $path ]]; then
+        ln -sf "$path.distrib" "$archived" && \
+            dpkg-divert --quiet --package dkms --rename --add "$path"
+    else
+        copy_module "$1" "$archived"
+    fi
+}
+
+# Print the path of a module without links in its directory. The configured one can
+# be another one now, for example /usr/lib/modules instead of /lib/modules.
+real_path()
+(
+    # $1 = path
+    local dir="${1%/*}"
+    # No external command, as nobody would notice if it fails. The directory can be gone.
+    ! cd -P "$dir" 2>/dev/null || dir=$PWD
+    echo "$dir/${1##*/}"
+)
+
+# Undo archive_module()
+restore_module()
+{
+    # $1 = archived module
+    # $2 = original location
+    # $3 = path that it is diverted from, if it is
+    # our_modules = real paths where our own modules still are, set by the caller
+    # replaced_originals = archived modules that cannot be put back
+    # temporary = see copy_module()
+    local link
+    local current
+    local -r real_path=$(real_path "$2")
+    local diverted_by
+    local diverted_to
+    local owner
+    if [[ $3 ]]; then
+        diverted_by=$(dpkg-divert --listpackage "$3") && diverted_to=$(dpkg-divert --truename "$3") || return 1
+        # The diversion of another package can have the same destination, and there can
+        # be another one of ours by now. Neither of them has the module from $1.
+        if [[ $diverted_by = dkms && $diverted_to = "$3.distrib" ]]; then
+            # The package may have been removed in the meantime
+            if [[ -e $3.distrib || -L $3.distrib ]]; then
+                owner=$(find_other_owner "$3") || return 1
+                if [[ $owner ]]; then
+                    echo "Cannot restore $3, as $3.distrib belongs to something else now:" >&2
+                    echo "$owner" >&2
+                    return 1
+                fi
+                echo "Restoring archived original module $2"
+            fi
+            # dpkg-divert fails if there is another module in its place
+            [[ ! ${our_modules[$real_path]} ]] || rm -f "$2" || return 1
+            dpkg-divert --quiet --package dkms --divert "$3.distrib" --rename --remove "$3" || return 1
+            our_modules[$real_path]=""
+        elif [[ ! $diverted_by ]] && [[ ${our_modules[$real_path]} || ( ! -e $2 && ! -L $2 ) ]]; then
+            # Somebody has removed the diversion, but the module is not back
+            if [[ -e $3.distrib || -L $3.distrib ]]; then
+                owner=$(find_other_owner "$3") || return 1
+                if [[ ! $owner ]]; then
+                    echo "Cannot restore $3, as somebody has removed its diversion, but $3.distrib is still there." >&2
+                    echo "If that is the original module, rename it to $3. Otherwise move it away." >&2
+                    return 1
+                fi
+            fi
+            owner=$(search_packages "$3") || return 1
+            [[ ! $owner ]] || warn "Cannot restore $3, as it is gone. Reinstall ${owner%%: *} to get it back."
+        fi
+        # What is there now is from the package
+        rm -f "$1" "$1.origin"
+        return
+    fi
+    link=$(link_target "$1") || return 1
+    current=$(link_target "$2") || return 1
+    rm -f "$2.dkms-new-$temporary" || return 1
+    # Replace ours in one step, so that there is always one
+    if [[ ${our_modules[$real_path]} || ( ! -e $2 && ! -L $2 ) ]]; then
+        echo "Restoring archived original module $2"
+        mkdir -p "${2%/*}" && copy_module "$1" "$2" || return 1
+        our_modules[$real_path]=""
+    # There is another one by now, for example from an update of the kernel. Or
+    # it is the same, if this got interrupted. But a link is not the same as a copy
+    # of its target, that one can be deleted at any time. With a directory, diff would
+    # look for a file in it.
+    elif [[ $link != "$current" ]] || { [[ ! $link ]] && ! { [[ -f $2 ]] && diff "$1" "$2" &>/dev/null; }; }; then
+        replaced_originals[$1]=$2
+        return
+    fi
+    rm -f "$1" "$1.origin"
+}
+
+# Put back the original modules that do_install() has archived
+restore_original_modules()
+{
+    # $1 = kernel version
+    # $2 = arch
+    # $3 = directory they are archived in
+    # our_modules, older_paths, replaced_originals, temporary = set by undo_install()
+    local origin_file
+    local original_module
+    local original_location
+    local origin_files
+    local link
+    local diverted
+    local -A original_locations=()
+    local -a others=()
+    local -a replacing=()
+    [[ -d $3 ]] || return 0
+    origin_files=$(find "$3" -type f -name "*.origin") || return 1
+    if [[ $origin_files && ! $temporary ]]; then
+        temporary=$RANDOM$RANDOM$RANDOM
+        echo "temporary $temporary" >> "$3/.installing" || return 1
+    fi
+    # The ones that replace ours come last. If one of them is just a broken link,
+    # there would not be any module until the others are back.
+    while IFS= read -r origin_file; do
+        [[ $origin_file ]] || continue
+        original_location=$(head -n 1 "$origin_file") || return 1
+        original_locations[$origin_file]=$original_location
+        if [[ ${our_modules[$(real_path "$original_location")]} ]]; then
+            replacing+=("$origin_file")
+        else
+            others+=("$origin_file")
+        fi
+    done <<< "$origin_files"
+    for origin_file in "${others[@]}" "${replacing[@]}"; do
+        original_module=${origin_file%.origin}
+        original_location=${original_locations[$origin_file]}
+        while [[ $original_location = *//* ]]; do
+            original_location=${original_location//\/\///}
+        done
+        if [[ ! -f $original_module && ! -L $original_module ]]; then
+            # It is back in place, only this has not been deleted yet
+            rm -f "$origin_file" "$original_module.dkms-new-$temporary" || return 1
+            continue
+        fi
+        # Older versions could archive a link that they had installed. A
+        # link to a built module with any other path is from somebody else.
+        link=$(link_target "$original_module") || return 1
+        if [[ ${older_paths[$(real_path "$original_location")]} ]] && leads_to_built_module "$original_module" "$link" "$1" "$2"; then
+            rm -f "$original_module" "$origin_file" || return 1
+            continue
+        fi
+        if is_in_install_tree "$original_location" "$1"; then
+            # archive_module() has written this down if the module was diverted
+            diverted=$(sed -n 2p "$origin_file") || return 1
+            if ! restore_module "$original_module" "$original_location" "$diverted"; then
+                warn "The original module is still in $original_module"
+                return 1
+            fi
+        else
+            warn "Bad original location '$original_location' in $origin_file"
+        fi
+    done
+}
+
+# Print what tells an installed file apart from others. The inode does not help:
+# cp keeps it when it overwrites a file, and ours gets another one if a different
+# DKMS package archives it and puts it back.
+file_id()
+{
+    # $1 = file
+    local id
+    local content
+    # The decimal point depends on the locale
+    id=$(LC_ALL=C stat -c %.9Y "$1") || return 1
+    if [[ -L $1 ]]; then
+        content=$(readlink "$1") || return 1
+        content=$(sha256sum <<< "$content") || return 1
+        # A file that has the target of the link in it is not the same
+        id+=":link"
+    else
+        content=$(sha256sum < "$1") || return 1
+    fi
+    echo "$id:${content%% *}"
+}
+
+# Delete the directory of a module if it is empty now, and then its parents
+delete_empty_module_dir()
+{
+    # $1 = path of the module
+    # $2 = kernel version
+    local dir="${1%/*}"
+    local -r kernel_dir="${1%"/$2/"*}/$2"
+    dir="${dir#"$kernel_dir"}"
+    while [[ $dir = /* ]]; do dir=${dir#/}; done
+    [[ $dir ]] || return 0
+    case "$running_distribution" in
+        debian* | ubuntu* | arch* | gentoo*)
+            ;;
+        *)
+            ! (cd "$kernel_dir" && rpm -qf "$dir") &>/dev/null || return 0
+            ;;
+    esac
+    (cd "$kernel_dir" && rmdir -p --ignore-fail-on-non-empty "$dir") 2>/dev/null || true
+}
+
+# Delete the modules that are listed in .installing, and put the original ones
+# back. This is how a do_install() that did not finish gets undone, and also how
+# do_uninstall() works. If this fails or gets interrupted, it can be repeated.
+# This must not need dkms.conf or the built modules, they can be gone by then.
+# These lines can be in .installing:
+#   uninstall <version>  = this is from do_uninstall()
+#   temporary <number>   = modules get copied to <path>.dkms-new-<number> first
+#   - <path>             = do_install() is going to install a module there
+#   <id> <path>          = file_id() of a module that is ours
+#   older <path>         = a dkms version that did not write down any of this has
+#                          installed a module there
+undo_install()
+{
+    # $1 = kernel version
+    # $2 = arch
+    local -r backup_dir="$dkms_tree/$module/original_module/$1/$2"
+    local id
+    local current_id
+    local path
+    local original_module
+    local old
+    local journal
+    local temporary=""
+    local -a paths=()
+    local -A older_paths=()
+    local -A our_modules=()
+    local -A replaced_originals=()
+    # Without it, nothing has been changed yet
+    [[ -f $backup_dir/.installing ]] || return 0
+    journal=$(cat "$backup_dir/.installing") || return 1
+    while read -r id path; do
+        [[ $id != temporary ]] || temporary=$path
+        [[ $path = /* ]] || continue
+        paths+=("$path")
+        [[ $id != older ]] || older_paths[$(real_path "$path")]="yes"
+        [[ ! $temporary || $id != - ]] || rm -f "$path.dkms-new-$temporary" || return 1
+        # It can be gone, or even a directory by now
+        [[ -f $path || -L $path ]] || continue
+        # Do not delete a file that has replaced ours in the meantime, for
+        # example the same module from a package. After a power loss, ours
+        # can be empty. That is never a link, -s would look at its target.
+        current_id=$(file_id "$path") || return 1
+        [[ $current_id = "$id" || ( ! -L $path && ! -s $path && ${current_id%:*} = "${id%:*}" ) ]] || continue
+        our_modules[$(real_path "$path")]="yes"
+    done <<< "$journal"
+    # Put the original ones back first. They replace ours if they have the same
+    # path. So there is always one, also if this fails or gets interrupted.
+    restore_original_modules "$1" "$2" "$backup_dir" || return 1
+    for path in "${paths[@]}"; do
+        [[ ! ${our_modules[$(real_path "$path")]} ]] || rm -f "$path" || return 1
+        delete_empty_module_dir "$path" "$1"
+    done
+    if [[ ${#replaced_originals[@]} != 0 ]]; then
+        # Another DKMS package can put ours back before this gets repeated. Keep
+        # it then, as there is no original one anymore to replace it.
+        sed -n '/^uninstall /p' "$backup_dir/.installing" > "$backup_dir/.installing.new" && \
+            mv -f "$backup_dir/.installing.new" "$backup_dir/.installing" || return 1
+    fi
+    # As long as this can be repeated, it may be possible then to put these back
+    for original_module in "${!replaced_originals[@]}"; do
+        # There can be one from an earlier time
+        old="$original_module.old"
+        while [[ -e $old || -L $old ]]; do old+=".old"; done
+        warn "Not restoring ${replaced_originals[$original_module]}, as there is a different one now." \
+            "The archived original module is left in $old"
+        mv -f "$original_module" "$old" && rm -f "$original_module.origin" || return 1
+    done
+    rm -f "$backup_dir/.installing.new" "$backup_dir/.installing" || return 1
+    # An empty directory that is left does not matter
+    find "${backup_dir%/*/*}" -type d -empty -delete || true
+}
+
+# Print the version that an interrupted do_uninstall() was about to uninstall. As
+# long as the kernel-<kernelver> symlink is there, it has not changed anything.
+get_unfinished_uninstall()
+{
+    # $1 = kernel version
+    # $2 = arch
+    local line=""
+    [[ ! -L $dkms_tree/$module/kernel-$1-$2 ]] || return 0
+    # No external command, as nobody would notice if it fails
+    { read -r line < "$dkms_tree/$module/original_module/$1/$2/.installing"; } 2>/dev/null
+    [[ $line != "uninstall "* ]] || echo "${line#uninstall }"
+}
+
+# Undo a do_install() that got interrupted, or finish a do_uninstall()
+do_finish_interrupted()
+{
+    # $1 = kernel version
+    # $2 = arch
+    local -r backup_dir="$dkms_tree/$module/original_module/$1/$2"
+    local unfinished
+    [[ -d $backup_dir ]] || return 0
+    # It is empty if it only had to be deleted. The same for collisions/ in it.
+    find "$dkms_tree/$module/original_module" -type d -empty -delete
+    if [[ ! -L $dkms_tree/$module/kernel-$1-$2 && -f $backup_dir/.installing ]]; then
+        unfinished=$(get_unfinished_uninstall "$1" "$2")
+        if [[ $unfinished ]]; then
+            module_version="$unfinished" delayed_depmod=1 do_uninstall "$1" "$2"
+            return
+        fi
+        echo "Undoing an install of $module for kernel $1 ($2) that was interrupted."
+        touch "$dkms_tree/depmod-pending-$1-$2" || die 6 "Cannot write to $dkms_tree"
+        if ! undo_install "$1" "$2"; then
+            run_pending_depmod "$1" "$2"
+            die 6 "Cannot undo a previous install that is incomplete." \
+                "Fix the cause shown above, then try again."
+        fi
+    fi
+}
+
+# Every command that installs or uninstalls a module has to call this before it
+# does or checks anything else, as it can quit for many reasons, for example if
+# the module cannot be built. It does not matter which command was interrupted,
+# or for which version of the module. If this fails, it is not tried again, but
+# the command must not go on with this module and kernel. It can go on if just
+# depmod fails, as it may be going to remove the module that is the cause of that.
+finish_interrupted()
+{
+    # $1 = module
+    # $2 = kernel version
+    # $3 = arch
+    local -r key="$1/$2/$3"
+    # With a source tree or an archive, this is not known yet
+    [[ $1 ]] || return 0
+    if [[ ! ${finished[$key]} ]]; then
+        (module="$1" do_finish_interrupted "$2" "$3")
+        finished[$key]=$?
+        # This can also be the only thing that is missing
+        [[ ${finished[$key]} != 0 ]] || run_pending_depmod "$2" "$3"
+    fi
+    return "${finished[$key]}"
+}
+
+# The same for all kernels that were given. If it fails for one of them, the others
+# are still done, so this is checked again when it is their turn.
+finish_interrupted_kernels()
+{
+    local i
+    for ((i=0; i < ${#kernelver[@]}; i++)); do
+        finish_interrupted "$module" "${kernelver[$i]}" "${arch[$i]}"
+    done
+}
+
+# The same for all modules. The ones for which it fails are added to
+# unfinished_modules.
+finish_all_interrupted()
+{
+    # $1 = kernel version
+    # $2 = arch
+    local name
+    for name in "$dkms_tree"/*/original_module/"$1/$2"; do
+        [[ -d $name ]] || continue
+        name=${name#"$dkms_tree/"}
+        name=${name%%/*}
+        finish_interrupted "$name" "$1" "$2" || unfinished_modules+=("$name($?)")
+    done
+    ((${#unfinished_modules[@]} == 0))
+}
+
+# Undo do_install() and quit
+abort_install()
+{
+    # $1 = kernel version
+    # $2 = arch
+    # $3 = error message
+    undo_install "$1" "$2"
+    run_depmod "$1" "$2"
+    die 6 "$3"
+}
+
 # Install a previously built module
 # There are huge swaths of code here that special-case for various distros.
 # They should be split into their own functions.
 do_install()
 {
     [[ $kernelver && $arch ]] || die 16 "do_install: Empty \$kernelver or \$arch"
+
+    # If this is given a source tree or an archive, only add_module() finds out
+    # which module it is.
+    if ! is_module_built "$module" "$module_version" "$kernelver" "$arch" && \
+       ! is_module_added "$module" "$module_version"; then
+        add_module
+        echo ""
+    fi
 
     # If the module has not been built, try to build it first.
     is_module_built "$module" "$module_version" "$kernelver" "$arch" || do_build
@@ -1858,13 +2537,7 @@ do_install()
     local -r lib_tree="$install_tree/$kernelver"
     local -r original_module_backup_dir="$dkms_tree/$module/original_module/$kernelver/$arch"
     local -r active_link="$dkms_tree/$module/kernel-$kernelver-$arch"
-    # The version currently active for this kernel/arch, if any. It gets
-    # uninstalled once the new version has passed the sanity checks.
-    local old_active_version
-    if [[ -L $active_link ]]; then
-        old_active_version=$(readlink "$active_link")
-        old_active_version=${old_active_version%%/*}
-    fi
+    local -r installed_list="$base_dir/.installed_modules"
     local count
     local index
     local symlink
@@ -1894,6 +2567,7 @@ do_install()
     read_conf_strict_or_die "$kernelver" "$arch"
 
     # Validate build completeness (skip excluded modules)
+    local -a install_paths=()
     for ((index=0; index < num_modules; index++)); do
         # Skip modules that are excluded due to BUILD_EXCLUSIVE restrictions
         if ! check_build_exclusive_for_module "$index" "$kernelver" "$arch"; then
@@ -1905,6 +2579,8 @@ do_install()
         m=${dest_module_name[index]}
         f=$(compressed_or_uncompressed "$base_dir/module" "$m")
         [[ $f && -f $f ]] || die 6 "Missing module $m in $base_dir/module"
+        install_paths[index]=$(get_install_path "$index" "$kernelver" "$arch")
+        [[ ! -d ${install_paths[index]} ]] || die 6 "${install_paths[index]} is a directory."
     done
 
     # Check that its not already installed (kernel symlink)
@@ -1916,6 +2592,52 @@ do_install()
     # while the second half of the upgrade, the removal, then succeeds, leaving us with
     # nothing installed.
     [[ $rpm_safe_upgrade ]] && force="true"
+
+    # Undo a previous install by an older version that got interrupted. The
+    # modules it has copied would pass for already installed ones.
+    if [[ ! -L $active_link ]]; then
+        # These versions did not write down which modules they copied. If one of
+        # them has archived an original module here, a module that has appeared
+        # since then may be its copy, or belong to something else. A link to a
+        # built module is from symlink_modules.
+        local older=""
+        if [[ -d $original_module_backup_dir && ! -f $original_module_backup_dir/.installing ]]; then
+            older=$(find "$original_module_backup_dir" -name '*.origin') || \
+                die 6 "Cannot undo a previous install that is incomplete."
+        fi
+        if [[ $older ]]; then
+            local leftover
+            local link
+            local id
+            local -a leftovers=()
+            local -a lines=()
+            for leftover in "${install_paths[@]}"; do
+                lines+=("older $leftover")
+                link=$(link_target "$leftover") || die 6 "Cannot undo a previous install that is incomplete."
+                if leads_to_built_module "$leftover" "$link" "$kernelver" "$arch"; then
+                    id=$(file_id "$leftover") || die 6 "Cannot undo a previous install that is incomplete."
+                    lines+=("$id $leftover")
+                elif [[ -e $leftover && ! $force ]]; then
+                    older=$(find "$original_module_backup_dir" -name '*.origin' ! -newer "$leftover") || \
+                        die 6 "Cannot undo a previous install that is incomplete."
+                    [[ ! $older ]] || leftovers+=("$leftover")
+                fi
+            done
+            ((${#leftovers[@]} == 0)) || die 6 \
+                "An earlier install of $module was interrupted. It may have left these modules behind:" \
+                "${leftovers[@]}" \
+                "Delete them if it did, and try again. If they are from something else, specify --force to keep them."
+            # Write it down now, so that the links get replaced or deleted like others.
+            # Do that in one step, as this is not done again once the file is there.
+            # shellcheck disable=SC2015
+            printf '%s\n' "${lines[@]}" > "$original_module_backup_dir/.installing.new" && \
+                mv -f "$original_module_backup_dir/.installing"{.new,} || \
+                die 6 "Cannot write to $original_module_backup_dir"
+            # So there is something to finish now
+            finished=()
+            finish_interrupted "$module" "$kernelver" "$arch" || exit
+        fi
+    fi
 
     if ! run_build_script pre_install "$pre_install" && ! [[ $force ]]; then
         die 101 "pre_install failed, aborting install." \
@@ -1945,18 +2667,36 @@ do_install()
     # its modules linger in the install tree: they may have different names
     # or a different compression suffix than the ones installed below.
     # depmod runs once, after the new modules are in place.
-    if [[ $old_active_version ]]; then
+    local old_active_version
+    if [[ -L $active_link ]]; then
+        old_active_version=$(readlink "$active_link")
+        old_active_version=${old_active_version%%/*}
         (module_version="$old_active_version" delayed_depmod=1 do_uninstall "$kernelver" "$arch") || \
             die 6 "Failed to uninstall $module/$old_active_version for kernel $kernelver ($arch)."
     fi
 
+    # A script of the package can have run dkms since this was checked, or if there is
+    # no lock, somebody else
+    [[ ! -L $active_link && ! -f $original_module_backup_dir/.installing ]] || \
+        die 6 "Another dkms command has changed $module in the meantime. Try again."
+    # From now on, undo_install() has something to do if this gets interrupted
+    local temporary=$RANDOM$RANDOM$RANDOM
+    if ! { mkdir -p "$original_module_backup_dir" && \
+           echo "temporary $temporary" > "$original_module_backup_dir/.installing" && \
+           touch "$dkms_tree/depmod-pending-$kernelver-$arch"; }; then
+        abort_install "$kernelver" "$arch" "Cannot write to $original_module_backup_dir"
+    fi
+
     # Save the original_module if one exists, none have been saved before, and this is the first module for this kernel
+    local install_path
+    local -A archived_modules=()
     for count in "${modules_to_install[@]}"; do
         local m
         local -a installed_modules
         local module_count
         local original_copy
         m=${dest_module_name[$count]}
+        install_path=${install_paths[$count]}
         readarray -t installed_modules < <(find_module "$lib_tree" "$m")
         module_count=${#installed_modules[@]}
         original_copy=$(compressed_or_uncompressed "$original_module_backup_dir" "$m")
@@ -1979,9 +2719,9 @@ do_install()
             for original_module in $archive_pref1 $archive_pref2 $archive_pref3 $archive_pref4; do
                 [[ -f $original_module ]] || continue
                 echo "Found pre-existing $original_module, archiving for uninstallation"
-                mkdir -p "$original_module_backup_dir"
-                mv -f "$original_module" "$original_module_backup_dir/"
-                echo "$original_module" > "$original_module_backup_dir/${original_module##*/}.origin"
+                archive_module "$original_module" "$original_module_backup_dir" || \
+                    abort_install "$kernelver" "$arch" "Archiving '$original_module' failed"
+                archived_modules[$original_module]="yes"
                 found_original="yes"
                 break
             done
@@ -1993,31 +2733,72 @@ do_install()
 
         if ((module_count > 1)); then
             echo "Multiple same named modules! $module_count named $m$module_suffix in $lib_tree/"
-            for module_dup in $(find_module "$lib_tree" "$m"); do
+            for module_dup in "${installed_modules[@]}"; do
+                [[ ! ${archived_modules[$module_dup]} ]] || continue
                 dup_tree="${module_dup#"${lib_tree}"}";
                 dup_name="${module_dup##*/}"
                 dup_tree="${dup_tree/"${dup_name}"}"
-                mkdir -p "$original_module_backup_dir/collisions/$dup_tree"
-                mv -f "$module_dup" "$original_module_backup_dir/collisions/$dup_tree/"
-                echo "$module_dup" > "$original_module_backup_dir/collisions/$dup_tree/$dup_name.origin"
+                archive_module "$module_dup" "$original_module_backup_dir/collisions/$dup_tree" || \
+                    abort_install "$kernelver" "$arch" "Archiving '$module_dup' failed"
+                archived_modules[$module_dup]="yes"
             done
         fi
 
-        # Copy module to its location
-        local toinstall
-        local dest_dir
-        local dest_name
-        toinstall=$(compressed_or_uncompressed "$base_dir/module" "$m")
-        dest_dir="$install_tree/$kernelver${dest_module_location[$count]}"
-        dest_name=${toinstall##*/}
-        echo "Installing $dest_dir/$dest_name"
-        mkdir -p "$dest_dir"
-        CP -f $symlink "$toinstall" "$dest_dir/$dest_name" || die 6 "Copying '$toinstall' failed"
+        # Only one gets archived above, and find_module() does not count links. So
+        # the one that is going to be overwritten can still be there, or one next
+        # to it with a different compression suffix.
+        for original_module in "$archive_pref3" "$install_path"; do
+            [[ -f $original_module || -L $original_module ]] || continue
+            [[ ! ${archived_modules[$original_module]} ]] || continue
+            echo "Found pre-existing $original_module, archiving for uninstallation"
+            archive_module "$original_module" "$original_module_backup_dir/collisions${dest_module_location[$count]}" || \
+                abort_install "$kernelver" "$arch" "Archiving '$original_module' failed"
+            archived_modules[$original_module]="yes"
+        done
     done
+
+    # Copy the modules to their location. This replaces an original one that has
+    # the same path in one step, so there is always one.
+    for count in "${modules_to_install[@]}"; do
+        local toinstall
+        local copy
+        local id
+        install_path=${install_paths[$count]}
+        toinstall="$base_dir/module/${install_path##*/}"
+        echo "Installing $install_path"
+        mkdir -p "${install_path%/*}"
+        # Rename it afterwards, so that there is never an incomplete module.
+        # Before that, write down which file it is, for undo_install().
+        copy="$install_path.dkms-new-$temporary"
+        if ! { echo "- $install_path" >> "$original_module_backup_dir/.installing" && \
+               CP -f $symlink "$toinstall" "$copy" && \
+               id=$(file_id "$copy") && \
+               echo "$id $install_path" >> "$original_module_backup_dir/.installing" && \
+               mv -f "$copy" "$install_path"; }; then
+            abort_install "$kernelver" "$arch" "Copying '$toinstall' failed"
+        fi
+    done
+
+    # Delete the other original ones
+    local archived_module
+    for archived_module in "${!archived_modules[@]}"; do
+        for install_path in "${install_paths[@]}"; do
+            # The directory can be a link to another one
+            [[ ${archived_module##*/} = "${install_path##*/}" && ${archived_module%/*} -ef ${install_path%/*} ]] && continue 2
+        done
+        rm -f "$archived_module" || abort_install "$kernelver" "$arch" "Deleting '$archived_module' failed"
+    done
+
+    # Keep the list of what was installed, do_uninstall() must not remove anything else
+    sed '/^temporary /d; /^- /d' "$original_module_backup_dir/.installing" > "$installed_list" || \
+        abort_install "$kernelver" "$arch" "Cannot write to $installed_list"
 
     # Create the kernel-<kernelver> symlink to designate this version as active
     rm -f "$active_link"
-    ln -s "$module_version/$kernelver/$arch" "$active_link"
+    ln -s "$module_version/$kernelver/$arch" "$active_link" || \
+        abort_install "$kernelver" "$arch" "Creating '$active_link' failed"
+    rm -f "$original_module_backup_dir/.installing"
+    find "$dkms_tree/$module/original_module" -type d -empty -delete
 
     # Add to kabi-tracking
     if [[ ! $NO_WEAK_MODULES ]]; then
@@ -2030,15 +2811,12 @@ do_install()
     # Run the post_install script
     run_build_script post_install "$post_install"
 
-    invoke_command "do_depmod $kernelver" "Running depmod" '' background || {
+    run_depmod "$kernelver" "$arch" || {
         do_uninstall "$kernelver" "$arch"
         die 6 "Problems with depmod detected. Automatically uninstalling this module." \
             "Install Failed (depmod problems). Module rolled back to built state."
         exit 6
     }
-    # depmod just ran for this kernel; drop any pending marker left by the
-    # uninstall of the previous version.
-    rm -f "${dkms_tree:?}/depmod-pending-$kernelver-$arch"
 
     if [[ $modprobe_on_install ]] && [[ $kernelver = "$(uname -r)" ]]; then
         # Make the newly installed modules available immediately
@@ -2055,6 +2833,54 @@ do_install()
     check_and_rebuild_dependent_modules "${kernelver[0]}" "${arch[0]}"
 }
 
+# Find a module that do_install() has recorded in .installed_modules. If there is
+# another one in its place now, that is not ours. The file itself may be different,
+# as modules can be signed or stripped after they were installed. But if either of them
+# is a link, it has to be the recorded one, no matter where it leads. Without a record,
+# it has to lead to the module that was built for the active version. Do not look for a
+# module next to it with a different compression suffix, that can be from a package.
+# This prints nothing if it is not there anymore, and fails if that cannot be read.
+find_recorded_module()
+{
+    # $1 = module
+    # $2 = kernel version
+    # $3 = arch
+    # $4 = recorded path
+    # $5 = recorded id, or "older" if it was installed by a version that has no record
+    local id
+    local link
+    local active
+    local name
+    local built
+    local built_version
+    local version
+    is_in_install_tree "$4" "$2" && [[ -f $4 || -L $4 ]] || return 0
+    # Only this is an error, see above
+    id=$(file_id "$4") && link=$(link_target "$4") || return 1
+    if [[ $id = "$5" ]]; then
+        echo "$4"
+        return
+    fi
+    if [[ $link && $5 = older ]]; then
+        active=$(readlink "$dkms_tree/$1/kernel-$2-$3") || return 1
+        [[ $link != "$dkms_tree/$1/$active/module/${4##*/}" ]] || echo "$4"
+        return 0
+    fi
+    [[ ! $link && $5 != *:link:* ]] || return 0
+    name=${4##*/}
+    name=${name%"$module_uncompressed_suffix"*}
+    built=$(compressed_or_uncompressed "$dkms_tree/$1/kernel-$2-$3/module" "$name")
+    # Read each of them only once. If that fails, it does not tell anything.
+    [[ $built ]] && built_version=$(get_module_verinfo "$built" 2>/dev/null) && \
+        version=$(get_module_verinfo "$4" 2>/dev/null) || return 0
+    # Without either field even unrelated modules have the same version.
+    if [[ ! $version && ! $built_version ]]; then
+        cmp -s "$built" "$4" && echo "$4"
+        return 0
+    fi
+    [[ $version != "$built_version" ]] || echo "$4"
+}
+
 # List each kernel object that has been installed for a particular module.
 list_each_installed_module()
 {
@@ -2062,12 +2888,18 @@ list_each_installed_module()
     # $2 = kernel version
     # $3 = arch
     local count
-    local real_dest_module_location
+    local id
     local mod
+    local -r installed_list="$dkms_tree/$1/kernel-$2-$3/.installed_modules"
+    if [[ -f $installed_list ]]; then
+        while read -r id mod; do
+            find_recorded_module "$1" "$2" "$3" "$mod" "$id"
+        done < "$installed_list"
+        return
+    fi
     for ((count=0; count < num_modules; count++)); do
-        real_dest_module_location="$(find_actual_dest_module_location "$1" "$count" "$2" "$3")"
-        mod=$(compressed_or_uncompressed "$install_tree/$2${real_dest_module_location}" "${dest_module_name[$count]}")
-        echo "$mod"
+        mod=$(find_actual_dest_module_location "$1" "$count" "$2" "$3")
+        [[ ! $mod ]] || find_recorded_module "$1" "$2" "$3" "$mod" older
     done
 }
 
@@ -2120,8 +2952,16 @@ maybe_add_module() (
 )
 
 maybe_build_module() (
+    local -r installed_list="$dkms_tree/$1/$2/$3/$4/.installed_modules"
+    local recorded=""
+    local installed
     is_module_built "$1" "$2" "$3" "$4" && {
         if [[ "$force" = "true" ]]; then
+            # It can be installed, and then it still has to be uninstalled later on
+            if [[ -f $installed_list ]]; then
+                installed=$(cat "$installed_list") || return 1
+                recorded="yes"
+            fi
             do_unbuild "$3" "$4"
         else
             echo "Module $1/$2 already built for kernel $3 ($4), skip." \
@@ -2129,10 +2969,14 @@ maybe_build_module() (
             return 0
         fi
     }
-    module="$1" module_version="$2" kernelver="$3" arch="$4" do_build
+    module="$1" module_version="$2" kernelver="$3" arch="$4" do_build || return
+    if [[ $recorded ]]; then
+        { [[ ! $installed ]] || printf '%s\n' "$installed"; } > "$installed_list"
+    fi
 )
 
 maybe_install_module() (
+    finish_interrupted "$1" "$3" "$4" || return
     is_module_installed "$1" "$2" "$3" "$4" && {
         if [[ "$force" = "true" ]]; then
             do_uninstall "$3" "$4"
@@ -2140,7 +2984,8 @@ maybe_install_module() (
         else
             echo "Module $1/$2 already installed on kernel $3 ($4), skip." \
                  "You may override by specifying --force."
-            return 0
+            depmod_is_done "$3" "$4"
+            return
         fi
     }
     module="$1" module_version="$2" kernelver="$3" arch="$4" do_install
@@ -2155,9 +3000,19 @@ build_module() {
 
 install_module() {
     local i
+    local status=0
+    local failed=0
     for ((i=0; i < ${#kernelver[@]}; i++)); do
         maybe_install_module "$module" "$module_version" "${kernelver[$i]}" "${arch[$i]}"
+        status=$?
+        # 77 only means that the module is not for this kernel, but depmod can have
+        # failed before that
+        [[ $status != 77 ]] || depmod_is_done "${kernelver[$i]}" "${arch[$i]}" || status=1
+        # Do not hide this if it works for the next kernel
+        ((status == 0 || status == 77)) || failed=$status
     done
+    ((failed == 0)) || return "$failed"
+    return "$status"
 }
 
 possible_dest_module_locations()
@@ -2195,11 +3050,19 @@ find_actual_dest_module_location()
     dkms_owned=$(compressed_or_uncompressed "${dkms_tree}/${module}/kernel-${kernelver}-${arch}/module" "${dest_module_name[$count]}")
 
     for l in $locations; do
-        installed=$(compressed_or_uncompressed "${install_tree}/${kernelver}${l}" "${dest_module_name[${count}]}")
-        if [[ $installed ]] && compare_module_version "${dkms_owned}" "${installed}" &>/dev/null; then
-            echo "${l}"
-            return 0
+        # It has the same name as in the dkms tree. One with a different
+        # compression suffix can be from a package.
+        installed="$install_tree/$kernelver$l/${dkms_owned##*/}"
+        [[ $dkms_owned && -f $installed ]] || continue
+        if [[ $l = "${dest_module_location[$count]}" ]]; then
+            compare_module_version "${dkms_owned}" "${installed}" &>/dev/null || continue
+        else
+            # DEST_MODULE_LOCATION as written in dkms.conf is often where the
+            # kernel package has its own module of the same name and version
+            diff "${dkms_owned}" "${installed}" &>/dev/null || continue
         fi
+        echo "$installed"
+        return 0
     done
 
 }
@@ -2211,21 +3074,36 @@ do_uninstall()
     # $2 = arch
 
     local -r original_module_backup_dir="$dkms_tree/$module/original_module/$1/$2"
+    local -r installed_list="$dkms_tree/$module/$module_version/$1/$2/.installed_modules"
 
     echo "Module $module/$module_version for kernel $1 ($2):"
 
-    # Read the conf file
+    # Read the conf file. It can be gone: if a package gets upgraded, dpkg deletes the
+    # source even if dkms remove has failed. The list of the modules is enough then.
     set_module_suffix "$1"
-    read_conf_or_die "$1" "$2"
+    if [[ ! -e $dkms_tree/$module/$module_version/source/dkms.conf && \
+          ( -f $installed_list || $(get_unfinished_uninstall "$1" "$2") = "$module_version" ) ]]; then
+        num_modules=0
+        post_remove=""
+    else
+        read_conf_or_die "$1" "$2"
+    fi
 
     # If kernel-<kernelver> symlink points to this module, check for original_module and put it back
-    local was_active
     local kernel_symlink
-    local real_dest_module_location
-    was_active=""
+    local origmod
+    local count
+    local m
+    local installed
+    local found
+    local id
+    local line
+    local origin_files
+    local original_location
+    local -a recorded=()
+    local undo="yes"
     kernel_symlink=$(readlink -f "$dkms_tree/$module/kernel-$1-$2")
     if [[ $kernel_symlink = $dkms_tree/$module/$module_version/$1/$2 ]]; then
-        was_active="true"
         echo "Before uninstall, this module version was ACTIVE on this kernel."
         # remove kabi-tracking if last instance removed
         if [[ ! $NO_WEAK_MODULES ]]; then
@@ -2235,85 +3113,99 @@ do_uninstall()
             fi
         fi
 
+        # From now on, depmod has to run, even if this gets interrupted
+        touch "$dkms_tree/depmod-pending-$1-$2" || die 6 "Cannot write to $dkms_tree"
+
+        # Write down what has to be undone. Nothing is changed until this is complete.
+        if ! { mkdir -p "$original_module_backup_dir" && \
+               echo "uninstall $module_version" > "$original_module_backup_dir/.installing"; }; then
+            die 6 "Cannot write to $original_module_backup_dir"
+        fi
+        # Modules archived by older dkms versions have no .origin, or an empty one
+        # if the disk was full
         for ((count=0; count < num_modules; count++)); do
-            local m
-            m=${dest_module_name[$count]}
-
-            real_dest_module_location="$(find_actual_dest_module_location "$module" "$count" "$1" "$2")"
-
-            if [[ ${real_dest_module_location} ]]; then
-                echo "Deleting $install_tree/$1${real_dest_module_location}/$m$module_suffix"
-                rm -f "${install_tree:?}/$1${real_dest_module_location}/$m$module_uncompressed_suffix"*
-                dir_to_remove="${real_dest_module_location#/}"
-                while [[ ${dir_to_remove} != "${dir_to_remove#/}" ]]; do
-                    dir_to_remove="${dir_to_remove#/}"
-                done
-
-                case "$running_distribution" in
-                    debian* | ubuntu* | arch* | gentoo*)
-                        (if cd "$install_tree/$1"; then rmdir -p --ignore-fail-on-non-empty "${dir_to_remove}"; fi || true)
-                        ;;
-                    *)
-                        (if cd "$install_tree/$1"; then rpm -qf "${dir_to_remove}" >/dev/null 2>&1 || rmdir -p --ignore-fail-on-non-empty "${dir_to_remove}"; fi || true)
-                        ;;
-                esac
-            else
-                echo "Module $m$module_suffix was not found within $install_tree/$1/"
-            fi
-            if [[ -d $original_module_backup_dir ]]; then
-                local origin_file
-                while IFS= read -r origin_file
-                do
-                    [[ $origin_file ]] || continue
-                    local original_module
-                    original_module=${origin_file%.origin}
-                    [[ -f $original_module ]] || continue
-                    local original_location
-                    original_location=$(head -n 1 "$origin_file")
-                    case $original_location in
-                        "$install_tree/$1/"*)
-                            echo "Restoring archived original module $original_location"
-                            mkdir -p "${original_location%/*}"
-                            mv -f "$original_module" "$original_location"
-                            rm -f "$origin_file"
-                            ;;
-                        *)  warn "Bad original location '$original_location' in $origin_file"
-                            ;;
-                    esac
-                done <<< "$(find "$original_module_backup_dir" -type f -name "$m.*.origin")"
-                find "${original_module_backup_dir%/*}" -type d -empty -delete
-            fi
-            local origmod
-            origmod=$(compressed_or_uncompressed "$original_module_backup_dir" "$m")
-            if [[ $origmod ]]; then
-                # Module was archived by older dkms versions without creating .origin
-                echo "Restoring archived original module"
-                mkdir -p "$install_tree/$1${DEST_MODULE_LOCATION[$count]}/"
-                mv -f "$origmod" "$install_tree/$1${DEST_MODULE_LOCATION[$count]}/" 2>/dev/null
-            fi
+            origmod=$(compressed_or_uncompressed "$original_module_backup_dir" "${dest_module_name[$count]}")
+            [[ ! $origmod || -s $origmod.origin ]] || \
+                echo "$install_tree/$1${DEST_MODULE_LOCATION[$count]}/${origmod##*/}" > "$origmod.origin" || \
+                die 6 "Cannot write to $original_module_backup_dir"
         done
-        rm -f "${dkms_tree:?}/$module/kernel-$1-$2"
+
+        # Remove the modules recorded by do_install(). A dkms version that did not
+        # record them has left just dkms.conf, which only tells what might have
+        # been installed.
+        if [[ -f $installed_list ]]; then
+            readarray -t recorded < "$installed_list" || die 6 "Cannot read $installed_list"
+        else
+            origin_files=$(find "$original_module_backup_dir" -name '*.origin') || \
+                die 6 "Cannot read $original_module_backup_dir"
+            for ((count=0; count < num_modules; count++)); do
+                # It may also have archived a link that it had installed here
+                echo "older $(get_install_path "$count" "$1" "$2")" >> "$original_module_backup_dir/.installing" || \
+                    die 6 "Cannot write to $original_module_backup_dir"
+                installed=$(find_actual_dest_module_location "$module" "$count" "$1" "$2")
+                [[ $installed ]] || installed=$(get_install_path "$count" "$1" "$2")
+                # If such a version got interrupted when it uninstalled this, the
+                # original module may be back, with only the .origin left
+                while IFS= read -r origmod; do
+                    [[ $origmod && ! -e ${origmod%.origin} && ! -L ${origmod%.origin} ]] || continue
+                    original_location=$(head -n 1 "$origmod") || die 6 "Cannot read $origmod"
+                    [[ $(real_path "$original_location") != "$(real_path "$installed")" ]] || installed=""
+                done <<< "$origin_files"
+                [[ ! $installed ]] || recorded+=("older $installed")
+            done
+        fi
+        for line in "${recorded[@]}"; do
+            [[ $line = *" /"* ]] || continue
+            installed=${line#* }
+            # If another DKMS package has archived ours, it can put it back while
+            # this is interrupted. So also write it down if it is not there now.
+            found=$(find_recorded_module "$module" "$1" "$2" "$installed" "${line%% *}") || \
+                die 6 "Cannot read $installed"
+            if [[ $found ]]; then
+                echo "Deleting $installed"
+                id=$(file_id "$installed") || die 6 "Cannot read $installed"
+                [[ $line = "$id $installed" ]] || line+=$'\n'"$id $installed"
+            else
+                if [[ -e $installed || -L $installed ]]; then
+                    echo "Keeping $installed, as it cannot be identified as ours."
+                else
+                    echo "Module ${installed##*/} was not found within $install_tree/$1/"
+                fi
+                for m in "${installed%"$module_uncompressed_suffix"*}$module_uncompressed_suffix"{,.gz,.xz,.zst}; do
+                    [[ $m != "$installed" && -f $m ]] || continue
+                    warn "There is still $m, which was not installed by $module/$module_version." \
+                        "It may be the one that gets loaded. If it is the same module, for example decompressed, delete it."
+                done
+            fi
+            echo "$line" >> "$original_module_backup_dir/.installing" || \
+                die 6 "Cannot write to $original_module_backup_dir"
+        done
+
+        # From now on, the module is not installed anymore, but only has to be
+        # cleaned up. If this gets interrupted, the next command does the rest.
+        rm -f "${dkms_tree:?}/$module/kernel-$1-$2" || \
+            die 6 "Failed to uninstall $module/$module_version for kernel $1 ($2)."
+    elif [[ $(get_unfinished_uninstall "$1" "$2") = "$module_version" ]]; then
+        echo "Finishing an uninstall that was interrupted."
+        touch "$dkms_tree/depmod-pending-$1-$2" || die 6 "Cannot write to $dkms_tree"
     else
         echo "This module version was INACTIVE for this kernel."
+        undo=""
     fi
+
+    if [[ $undo ]] && ! undo_install "$1" "$2"; then
+        # What is needed to repeat this has been kept
+        run_depmod "$1" "$2"
+        die 6 "Failed to uninstall $module/$module_version for kernel $1 ($2)." \
+            "Fix the cause shown above, then try again."
+    fi
+    [[ ! $undo ]] || rm -f "$installed_list"
 
     # Run the post_remove script
     run_build_script post_remove "$post_remove"
 
     # Run depmod because we changed $install_tree
-    if [[ ! $delayed_depmod ]]; then
-        invoke_command "do_depmod $1" "Running depmod" '' background
-    else
-        touch "$dkms_tree/depmod-pending-$1-$2"
-    fi
-
-    # Delete the original_module if nothing for this kernel is installed anymore
-    if [[ $was_active && -d $dkms_tree/$module/original_module/$1/$2 ]]; then
-        echo "Removing original module(s) from DKMS tree for kernel $1 ($2)"
-        rm -rf "${dkms_tree:?}/$module/original_module/$1/$2" 2>/dev/null
-        [[ $(find "$dkms_tree/$module/original_module/$1/"* -maxdepth 0 -type d 2>/dev/null) ]] || rm -rf "${dkms_tree:?}/$module/original_module/$1"
-    fi
-    [[ $(find "$dkms_tree/$module/original_module/"* -maxdepth 0 -type d 2>/dev/null) ]] || rm -rf "${dkms_tree:?}/$module/original_module"
+    [[ $delayed_depmod ]] || run_depmod "$1" "$2"
 }
 
 module_is_broken_and_die() {
@@ -2344,6 +3236,7 @@ maybe_unbuild_module()
 
 maybe_uninstall_module()
 {
+    finish_interrupted "$module" "$1" "$2" || return
     is_module_installed "$module" "$module_version" "$1" "$2" || {
         # Check if this module might have been excluded due to BUILD_EXCLUSIVE restrictions
         # If so, don't show the "not installed" message since it's expected
@@ -2385,7 +3278,8 @@ maybe_uninstall_module()
             echo "Module $module/$module_version is not installed for kernel $1 ($2)."\
                 "Skipping..."
         fi
-        return 0
+        depmod_is_done "$1" "$2"
+        return
     }
     do_uninstall "$1" "$2"
 }
@@ -2393,10 +3287,13 @@ maybe_uninstall_module()
 uninstall_module()
 {
     local i
+    local ret=0
     for ((i=0; i < ${#kernelver[@]}; i++)); do
         [[ $i = 0 ]] || echo ""
-        maybe_uninstall_module "${kernelver[$i]}" "${arch[$i]}"
+        # If this fails, still do the other kernels
+        (maybe_uninstall_module "${kernelver[$i]}" "${arch[$i]}") || ret=$?
     done
+    return "$ret"
 }
 
 do_unbuild()
@@ -2412,11 +3309,14 @@ do_unbuild()
 unbuild_module()
 {
     local i
+    local ret=0
     for ((i=0; i < ${#kernelver[@]}; i++)); do
         [[ $i = 0 ]] || echo ""
-        maybe_uninstall_module "${kernelver[$i]}" "${arch[$i]}"
+        # If this fails, keep the built module, so that it can be repeated
+        (maybe_uninstall_module "${kernelver[$i]}" "${arch[$i]}") || { ret=$?; continue; }
         maybe_unbuild_module "${kernelver[$i]}" "${arch[$i]}"
     done
+    return "$ret"
 }
 
 # Unregister a DKMS module.  This uninstalls any installed modules along the way.
@@ -2443,11 +3343,16 @@ remove_module()
     fi
 
     local i
+    local ret=0
     for ((i=0; i < ${#kernelver[@]}; i++)); do
-        maybe_uninstall_module "${kernelver[$i]}" "${arch[$i]}"
+        # If this fails, keep the built module, so that it can be repeated. Still do
+        # the other kernels: dpkg deletes the source of the old version even if this
+        # fails while a package gets upgraded.
+        (maybe_uninstall_module "${kernelver[$i]}" "${arch[$i]}") || { ret=$?; echo ""; continue; }
         maybe_unbuild_module "${kernelver[$i]}" "${arch[$i]}"
         echo ""
     done
+    ((ret == 0)) || return "$ret"
 
     # Delete the $module_version part of the tree if no other $module_version/$kernel_version dirs exist
     if ! find "$dkms_tree/$module/$module_version/"* -maxdepth 0 -type d 2>/dev/null | grep -Eqv "(build|tarball|driver_disk|rpm|deb|source)$"; then
@@ -2574,8 +3479,7 @@ module_status_built_extra() (
             echo -n " (Built modules are missing in the kernel modules folder)"
             break
         elif _is_module_installed "$@"; then
-            real_dest="$(find_actual_dest_module_location "$1" $count "$3" "$4")"
-            real_dest_mod=$(compressed_or_uncompressed "$install_tree/$3${real_dest}" "${dest_module_name[$count]}")
+            real_dest_mod=$(find_actual_dest_module_location "$1" $count "$3" "$4")
             if ! diff -q "$tree_mod" "$real_dest_mod" >/dev/null 2>&1; then
                 echo -n " (Differences between built and installed modules)"
                 break
@@ -2813,7 +3717,10 @@ load_tarball()
 
     # If it is an .rpm file. install it with rpm, run an autoinstall, and then exit.
     if [[ $archive_location = *.rpm ]]; then
+       # The scripts in it run dkms
+       unlock_dkms
        if rpm -Uvh "$archive_location"; then
+           lock_dkms
            autoinstall
            exit $?
        else
@@ -2855,6 +3762,9 @@ load_tarball()
         fi
         module="$PACKAGE_NAME"; module_version="$PACKAGE_VERSION"
         check_module_name
+        if [[ $action = install ]]; then
+            finish_interrupted "$module" "${kernelver[0]}" "${arch[0]}" || exit
+        fi
         if is_module_added "$module" "$module_version" && \
             [[ ! $force ]]; then
             die 8 "$module/$module_version is already added!" \
@@ -2925,6 +3835,9 @@ run_match()
     if [[ $template_kernel = "$kernelver" ]]; then
         die 2 "The templatekernel and the specified kernel version are the same."
     fi
+
+    finish_all_interrupted "$kernelver" "$arch" || return 6
+    run_pending_depmod "$kernelver" "$arch" || return
 
     # Read in the status of template_kernel
     local template_kernel_status
@@ -3062,6 +3975,10 @@ add_source_tree() {
     module="$PACKAGE_NAME"
     module_version="$PACKAGE_VERSION"
     check_module_name
+    # dkms install only knows now which module this is
+    if [[ $action = install ]]; then
+        finish_interrupted "$module" "${kernelver[0]}" "${arch[0]}" || exit
+    fi
     if [[ $force && -d $source_tree/$module-$module_version ]]; then
         echo >&2
         echo "Forcing install of $module/$module_version"
@@ -3089,8 +4006,15 @@ add_source_tree() {
 # functionality, and makes it much easier to reinstall DKMS kernel modules
 # by hand if dkms_autoinstaller is not used.
 autoinstall() {
+    # Do this for all modules, as not all of them are going to be installed below
+    delayed_depmod=1
+    finish_all_interrupted "${kernelver[0]}" "${arch[0]}"
+    delayed_depmod=
+    run_pending_depmod "${kernelver[0]}" "${arch[0]}" || return
+
     if [[ -f /etc/dkms/no-autoinstall ]]; then
         echo "Automatic installation of modules has been disabled."
+        ((${#unfinished_modules[@]} == 0))
         return
     fi
 
@@ -3108,7 +4032,7 @@ autoinstall() {
     local -a known_modules
     local -a installed_modules
     local -a skipped_modules
-    local -a failed_modules
+    local -a failed_modules=("${unfinished_modules[@]}")
     local -a unresolved_modules
     local -a deferred_modules
     local -A build_depends
@@ -3139,6 +4063,7 @@ autoinstall() {
     # Walk through our list of known modules, and create
     # a list of modules that need to be reinstalled.
     for m in "${known_modules[@]}"; do
+        finish_interrupted "$m" "${kernelver[0]}" "${arch[0]}" || continue
         v="${latest["$m"]}"
         # If the module is already installed or weak-installed, skip it.
         if _is_module_installed "$m" "$v" "${kernelver[0]}" "${arch[0]}"; then
@@ -3159,7 +4084,7 @@ autoinstall() {
         build_depends["$m"]="${BUILD_DEPENDS[*]}"
     done
 
-    [[ ${#to_install[@]} -eq 0 ]] && return 0
+    [[ ${#to_install[@]} -eq 0 && ${#failed_modules[@]} -eq 0 ]] && return 0
 
     while true; do
         progress=0
@@ -3295,19 +4220,21 @@ kernel_preinst()
     # run depmod only once after uninstalling all dkms modules
     delayed_depmod=1
 
+    # Do this for all modules, as not all of them are going to be uninstalled below
+    finish_all_interrupted "${kernelver[0]}" "${arch[0]}" || failed=" ${unfinished_modules[*]}"
+
     while IFS='/' read -r m v; do
         is_module_built "$m" "$v" "${kernelver[0]}" "${arch[0]}" || continue
+        finish_interrupted "$m" "${kernelver[0]}" "${arch[0]}" || continue
         read_conf_or_die "${kernelver[0]}" "${arch[0]}" "$dkms_tree/$m/$v/source/dkms.conf"
         [[ $AUTOINSTALL ]] || continue
         echo "dkms: removing module $m/$v for kernel ${kernelver[0]} (${arch[0]})" >&2
         (module="$m" module_version="$v" unbuild_module) || failed="$failed $m/$v($?)"
     done <<< "$(list_module_version_combos)"
 
-    if [[ -f $dkms_tree/depmod-pending-${kernelver[0]}-${arch[0]} ]]; then
-        rm -f "${dkms_tree:?}/depmod-pending-${kernelver[0]}-${arch[0]}"
-        invoke_command "do_depmod $1" "Running depmod" '' background
-    fi
     delayed_depmod=
+    # If this fails, the kernel can still be installed. The modules of dkms are gone from it.
+    run_pending_depmod "${kernelver[0]}" "${arch[0]}"
 
     # clean leftover empty directories
     [[ ! -d $install_tree/${kernelver[0]} ]] || find "$install_tree/${kernelver[0]}" -type d -empty -delete
@@ -3348,19 +4275,21 @@ kernel_prerm()
     # run depmod only once after uninstalling all dkms modules
     delayed_depmod=1
 
+    # Do this for all modules, as not all of them are going to be uninstalled below
+    finish_all_interrupted "${kernelver[0]}" "${arch[0]}" || failed=" ${unfinished_modules[*]}"
+
     while IFS='/' read -r m v; do
         [[ $m ]] || continue
         is_module_built "$m" "$v" "${kernelver[0]}" "${arch[0]}" || continue
+        finish_interrupted "$m" "${kernelver[0]}" "${arch[0]}" || continue
         echo "dkms: removing module $m/$v for kernel ${kernelver[0]} (${arch[0]})" >&2
         (module="$m" module_version="$v" unbuild_module) || failed="$failed $m/$v($?)"
         echo ""
     done <<< "$(list_module_version_combos)"
 
-    if [[ -f $dkms_tree/depmod-pending-${kernelver[0]}-${arch[0]} ]]; then
-        rm -f "${dkms_tree:?}/depmod-pending-${kernelver[0]}-${arch[0]}"
-        invoke_command "do_depmod $1" "Running depmod" '' background
-    fi
     delayed_depmod=
+    # If this fails, the kernel can still be removed. The modules of dkms are gone from it.
+    run_pending_depmod "${kernelver[0]}" "${arch[0]}"
 
     # clean leftover empty directories
     [[ ! -d $install_tree/${kernelver[0]} ]] || find "$install_tree/${kernelver[0]}" -type d -empty -delete
@@ -3477,6 +4406,7 @@ check_and_rebuild_dependent_modules() {
                 echo ""
                 echo "Rebuilding module $m/$v due to updated dependencies"
                 echo ""
+                finish_interrupted "$m" "$1" "$2" || exit
                 do_uninstall "$1" "$2"
                 do_unbuild "$1" "$2"
                 if do_build; then
@@ -3567,7 +4497,8 @@ module_suffix=""
 module_uncompressed_suffix=""
 module_compressed_suffix=""
 rpm_safe_upgrade=""
-declare -a directive_array=() kernelver=() arch=()
+declare -a directive_array=() kernelver=() arch=() unfinished_modules=()
+declare -A finished=()
 weak_modules_add=''
 weak_modules_remove=''
 last_mvka=''
@@ -3575,6 +4506,7 @@ last_mvka_conf=''
 try_source_tree=''
 die_is_fatal="yes"
 no_depmod=""
+lock_fd=""
 delayed_depmod=""
 prepared_kernel="none"
 autoinstall_changed=""
@@ -3755,6 +4687,16 @@ parallel_jobs=${parallel_jobs:-$(get_num_cpus)}
 # Require explicit --kernelver argument
 [[ $action =~ kernel_(preinst|postinst|prerm) ]] && have_one_kernel "$action"
 
+# Before finding out anything, also for which kernels --all is. This is kept until
+# dkms quits.
+case "$action" in
+    "" | status | mktarball)
+        ;;
+    *)
+        lock_dkms
+        ;;
+esac
+
 setup_kernels_arches "$action"
 
 # Since initramfs/initrd rebuild is not requested, skip it with Redhat's weak-modules
@@ -3818,13 +4760,15 @@ execute_pending_post_transaction() {
 case "$action" in
     remove | unbuild | uninstall)
         check_module_args "$action"
-        module_is_broken_and_die
-        module_is_added_or_die
         if [[ $action = uninstall ]]; then
             check_root
         else
             check_rw_dkms_tree
         fi
+        # Do this even if there is no such version, it may be another one
+        finish_interrupted_kernels
+        module_is_broken_and_die
+        module_is_added_or_die
         "${action}_module"
         ret=$?
         # Execute post_transaction command if set
@@ -3835,12 +4779,13 @@ case "$action" in
         ;;
     add | build | install)
         check_all_is_banned "$action" # TODO: fix/enable --all
-        [[ $action != add ]] && module_is_broken_and_die
         if [[ $action = install ]]; then
             check_root
+            finish_interrupted_kernels
         else
             check_rw_dkms_tree
         fi
+        [[ $action != add ]] && module_is_broken_and_die
         "${action}_module"
         ret=$?
         # Execute post_transaction command if set
