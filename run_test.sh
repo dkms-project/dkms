@@ -35,6 +35,7 @@ TEST_MODULES=(
     "dkms_invalid_scan_test"
     "dkms_circular_dependencies_test"
     "dkms_replace_test"
+    "dkms_partial_test"
     "dkms_noautoinstall_test"
     "dkms_failing_test"
     "dkms_failing_dependencies_test"
@@ -44,6 +45,7 @@ TEST_MODULES=(
     "dkms_nover_test"
     "dkms_emptyver_test"
     "dkms_nover_update_test"
+    "dkms_nover_update_test_other"
     "dkms_conf_test"
     "dkms_duplicate_test"
     "dkms_duplicate_built_test"
@@ -204,6 +206,8 @@ generalize_expected_output() {
     sed -i '/^Removing linked weak modules.*$/d' "${output_log}"
     # depmod reports the symbols of the dependency missing in the forced build only when System.map is available
     sed -i '/^depmod: WARNING: .* needs unknown symbol dkms_test_exported_function$/d' "${output_log}"
+    # If only depmod is run, there is no module name to keep the progress dots away
+    sed -i 's/^\(Running depmod\.\.\.\)\.* done\.$/\1 done./' "${output_log}"
     # Signing related output. Drop it from the output, to be more generic
     if (( NO_SIGNING_TOOL == 0 )); then
         sed -i '/^EFI variables are not supported on this system/d' "${output_log}"
@@ -257,6 +261,38 @@ run_with_expected_error() {
         return 1
     fi
     rm "${expected_output_log}" "${output_log}"
+}
+
+# Put a command into ${tmpdir} that fails for some arguments, and otherwise
+# runs the real one. Use it with PATH="${tmpdir}:${PATH}" and delete it then.
+create_failing_command() {
+    # $1: command
+    # $2: pattern of the arguments to fail for
+    # $3: what to do then, default: exit 1
+    cat > "${tmpdir}/$1" << EOF
+#!/bin/sh
+case "\$*" in
+    $2)
+        echo '$1: simulated error' >&2
+        ${3:-exit 1}
+        ;;
+esac
+exec "$(command -v "$1")" "\$@"
+EOF
+    # A space in the pattern has to be escaped
+    sh -n "${tmpdir}/$1"
+    chmod +x "${tmpdir}/$1"
+}
+
+# With many locales, the decimal point is a comma
+create_localized_stat() {
+    cat > "${tmpdir}/stat" << EOF
+#!/bin/sh
+output=\$("$(command -v stat)" "\$@") || exit 1
+[ "\${LC_ALL}" = C ] || output=\$(echo "\${output}" | tr . ,)
+echo "\${output}"
+EOF
+    chmod +x "${tmpdir}/stat"
 }
 
 generalize_make_log() {
@@ -1522,6 +1558,44 @@ run_status_with_expected_output 'dkms_test' << EOF
 dkms_test/1.0: added
 EOF
 
+echo 'Running dkms kernel_prerm (the uninstallation was interrupted before depmod)'
+dkms build -k "${KERNEL_VER}" -m dkms_test -v 1.0 > /dev/null
+touch "/var/lib/dkms/depmod-pending-${KERNEL_VER}-${KERNEL_ARCH}"
+run_with_expected_output dkms kernel_prerm -k "${KERNEL_VER}" << EOF
+dkms: removing module dkms_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH})
+Module dkms_test/1.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+
+Running depmod... done.
+EOF
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0: added
+EOF
+
+echo 'Running dkms kernel_preinst and kernel_prerm while depmod fails'
+# It is not run without modules.dep
+depmod "${KERNEL_VER}"
+for command in kernel_preinst kernel_prerm; do
+    dkms install -k "${KERNEL_VER}" -m dkms_test -v 1.0 > /dev/null
+    create_failing_command depmod '*'
+    # The kernel can still be removed then
+    PATH="${tmpdir}:${PATH}" dkms "${command}" -k "${KERNEL_VER}" > /dev/null 2>&1
+    rm "${tmpdir}/depmod"
+    if ! grep -q dkms_test "/lib/modules/${KERNEL_VER}/modules.dep"; then
+        echo >&2 'Error: depmod did run'
+        exit 1
+    fi
+    run_with_expected_output dkms "${command}" -k "${KERNEL_VER}" << EOF
+Running depmod... done.
+EOF
+    if grep dkms_test "/lib/modules/${KERNEL_VER}/modules.dep"; then
+        echo >&2 'Error: depmod did not run'
+        exit 1
+    fi
+done
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0: added
+EOF
+
 echo 'Running dkms kernel_postinst w/o kernel argument (expected error)'
 run_with_expected_error 4 dkms kernel_postinst << EOF
 
@@ -2322,8 +2396,23 @@ run_status_with_expected_output 'dkms_dependencies_rebuild_test' << EOF
 dkms_dependencies_rebuild_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
 EOF
 
+echo 'Interrupting the installation of the test module with dependencies'
+dkms uninstall -k "${KERNEL_VER}" -m dkms_dependencies_rebuild_test -v 1.0 > /dev/null
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nkill -KILL $PPID\n' > "${tmpdir}/ln"
+chmod +x "${tmpdir}/ln"
+if PATH="${tmpdir}:${PATH}" dkms install -k "${KERNEL_VER}" -m dkms_dependencies_rebuild_test -v 1.0 > /dev/null 2>&1; then
+    echo >&2 'Error: the installation was not interrupted'
+    exit 1
+fi
+rm "${tmpdir}/ln"
+run_status_with_expected_output 'dkms_dependencies_rebuild_test' << EOF
+dkms_dependencies_rebuild_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: built (Original modules exist)
+EOF
+
 echo 'Building and installing the downgraded prerequisite test module and trigger rebuild of the dependent module'
 run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_test -v 1.0 << EOF
+Running depmod... done.
 ${SIGNING_PROLOGUE}
 Building module(s)... done.${SIGNING_MESSAGE}
 Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}
@@ -2331,9 +2420,10 @@ Running depmod... done.
 
 Rebuilding module dkms_dependencies_rebuild_test/1.0 due to updated dependencies
 
+Undoing an install of dkms_dependencies_rebuild_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Running depmod... done.
 Module dkms_dependencies_rebuild_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
-Before uninstall, this module version was ACTIVE on this kernel.
-Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_dependencies_rebuild_test.ko${mod_compression_ext}
+This module version was INACTIVE for this kernel.
 Running depmod... done.
 Building module(s)... done.${SIGNING_MESSAGE_rebuild_dependencies}
 Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_dependencies_rebuild_test.ko${mod_compression_ext}
@@ -2555,6 +2645,1658 @@ run_status_with_expected_output 'dkms_test' << EOF
 dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
 EOF
 
+replaced_module="/lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_test.ko${mod_compression_ext}"
+archived_module="/var/lib/dkms/dkms_replace_test/original_module/${KERNEL_VER}/${KERNEL_ARCH}/dkms_test.ko${mod_compression_ext}"
+active_link="/var/lib/dkms/dkms_replace_test/kernel-${KERNEL_VER}-${KERNEL_ARCH}"
+built_module="/var/lib/dkms/dkms_replace_test/2.0/${KERNEL_VER}/${KERNEL_ARCH}/module/dkms_test.ko${mod_compression_ext}"
+
+echo 'Failing to install the replacement test module'
+dkms build -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+create_failing_command cp "*\\ ${replaced_module}.dkms-new-*"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+cp: simulated error
+Running depmod... done.
+
+Error! Copying '/var/lib/dkms/dkms_replace_test/2.0/${KERNEL_VER}/${KERNEL_ARCH}/module/dkms_test.ko${mod_compression_ext}' failed
+EOF
+rm "${tmpdir}/cp"
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+
+echo 'Failing to list the installed replacement test module'
+installed_list="${built_module%/module/*}/.installed_modules"
+create_failing_command sed '/^temporary\ /d*\ /d\ *'
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+sed: simulated error
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+
+Error! Cannot write to ${installed_list}
+EOF
+rm "${tmpdir}/sed"
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+
+echo 'Failing to mark the replacement test module as installed'
+create_failing_command ln "*${active_link##*/}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+ln: simulated error
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+
+Error! Creating '${active_link}' failed
+EOF
+rm "${tmpdir}/ln"
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+
+echo 'Installing the replacement test module after the installation was interrupted'
+# None of these are from dkms
+other_link="/lib/modules/${KERNEL_VER}/dkms_test_link.ko${mod_compression_ext}"
+ln -s "${built_module}" "${other_link}"
+echo 'another file' > "${replaced_module}.new"
+interrupt_replace_test() {
+    # The next dkms can be run with another locale
+    create_localized_stat
+    # shellcheck disable=SC2016
+    create_failing_command ln "*${active_link##*/}" 'kill -KILL $PPID; exit 1'
+    if PATH="${tmpdir}:${PATH}" dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+        echo >&2 'Error: the installation was not interrupted'
+        exit 1
+    fi
+    rm "${tmpdir}/ln" "${tmpdir}/stat"
+    cmp "${built_module}" "${replaced_module}"
+}
+interrupt_replace_test
+create_failing_command mv "*\\ ${replaced_module}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+mv: simulated error
+Warning: The original module is still in ${archived_module}
+Running depmod... done.
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+EOF
+rm "${tmpdir}/mv"
+# There is always one
+cmp "${built_module}" "${replaced_module}"
+# If undoing it gets interrupted before depmod, that still has to run
+# shellcheck disable=SC2016
+create_failing_command rm '*/.installing' "$(command -v rm)"' "$@"; kill -KILL $PPID; exit 1'
+if PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+    echo >&2 'Error: undoing the installation was not interrupted'
+    exit 1
+fi
+rm "${tmpdir}/rm"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+interrupt_replace_test
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+if [[ $(cat "${replaced_module}.new") != 'another file' ]]; then
+    echo >&2 "Error: ${replaced_module}.new was overwritten"
+    exit 1
+fi
+
+echo 'Installing it after an installation with an older version was interrupted'
+# Older versions did not write down which modules they copied
+rm "${active_link}"
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+
+Error! An earlier install of dkms_replace_test was interrupted. It may have left these modules behind:
+${replaced_module}
+Delete them if it did, and try again. If they are from something else, specify --force to keep them.
+EOF
+for pattern in '*.origin' '*.origin\ *'; do
+    create_failing_command find "${pattern}"
+    PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+find: simulated error
+
+Error! Cannot undo a previous install that is incomplete.
+EOF
+    rm "${tmpdir}/find"
+done
+cmp "${built_module}" "${replaced_module}"
+rm "${replaced_module}"
+# They write the path as it is in dkms.conf
+sed -i 's#.*/#&/#' "${archived_module}.origin"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+
+echo 'Uninstalling it after the installation was interrupted'
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+interrupt_replace_test
+for failing in 'rm *.dkms-new-*' 'sha256sum *' 'find *.origin' 'head *.origin'; do
+    create_failing_command "${failing%% *}" "${failing#* }"
+    PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+${failing%% *}: simulated error
+Running depmod... done.
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+EOF
+    rm "${tmpdir}/${failing%% *}"
+done
+# After a power loss, it can be empty
+cp -p "${replaced_module}" "${tmpdir}/same_mtime"
+: > "${replaced_module}"
+touch -r "${tmpdir}/same_mtime" "${replaced_module}"
+rm "${tmpdir}/same_mtime"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+
+echo 'Running depmod if dkms was interrupted before that'
+for state in installed autoinstalled uninstalled refused; do
+    [[ ${state} = *installed && ${state} != uninstalled ]] && command=install || command=uninstall
+    # shellcheck disable=SC2016
+    create_failing_command rm '*/.installing' "$(command -v rm)"' "$@"; kill -KILL $PPID; exit 1'
+    if PATH="${tmpdir}:${PATH}" dkms "${command}" -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+        echo >&2 "Error: the ${command} was not interrupted"
+        exit 1
+    fi
+    rm "${tmpdir}/rm"
+    case "${state}" in
+        installed)
+            run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod... done.
+Module dkms_replace_test/2.0 already installed on kernel ${KERNEL_VER} (${KERNEL_ARCH}), skip. You may override by specifying --force.
+EOF
+            dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+            ;;
+        autoinstalled)
+            run_with_expected_output dkms autoinstall -k "${KERNEL_VER}" << EOF
+Running depmod... done.
+EOF
+            ;;
+        uninstalled)
+            run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+            dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+            ;;
+        refused)
+            # An installation that does not get far has to do this, too
+            printf '#!/bin/sh\nexit 1\n' > /usr/src/dkms_replace_test-2.0/fail.sh
+            chmod +x /usr/src/dkms_replace_test-2.0/fail.sh
+            echo 'PRE_INSTALL="fail.sh"' >> /usr/src/dkms_replace_test-2.0/dkms.conf
+            run_with_expected_error 101 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod... done.
+Running the pre_install script:
+
+Error! pre_install failed, aborting install.
+You may override by specifying --force.
+EOF
+            sed -i '/^PRE_INSTALL=/d' /usr/src/dkms_replace_test-2.0/dkms.conf
+            rm /usr/src/dkms_replace_test-2.0/fail.sh
+            ;;
+    esac
+    if [[ -e /var/lib/dkms/depmod-pending-${KERNEL_VER}-${KERNEL_ARCH} ]]; then
+        echo >&2 'Error: depmod did run, but it is still marked as pending'
+        exit 1
+    fi
+done
+touch "/var/lib/dkms/depmod-pending-${KERNEL_VER}-${KERNEL_ARCH}"
+run_with_expected_output dkms match --templatekernel=fake_kernel -k "${KERNEL_VER}" << EOF
+Running depmod... done.
+
+Matching modules in kernel: ${KERNEL_VER} (${KERNEL_ARCH})
+to the configuration of kernel: fake_kernel (${KERNEL_ARCH})
+
+There is nothing to be done for this match.
+EOF
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+
+echo 'Installing and uninstalling it while depmod fails'
+# It is not run without modules.dep
+depmod "${KERNEL_VER}"
+create_failing_command depmod '*'
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting ${replaced_module}
+Restoring archived original module ${replaced_module}
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+
+Error! Problems with depmod detected. Automatically uninstalling this module.
+Install Failed (depmod problems). Module rolled back to built state.
+EOF
+PATH="${tmpdir}:${PATH}" run_with_expected_error 1 dkms autoinstall -k "${KERNEL_VER}" << EOF
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+EOF
+rm "${tmpdir}/depmod"
+# If it fails for one kernel, that is not hidden by the next one
+if dkms install -k "${KERNEL_VER}-other" -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+    echo >&2 'Error: the installation for the first kernel did not fail'
+    exit 1
+fi
+create_failing_command depmod '*'
+touch "/var/lib/dkms/depmod-pending-${KERNEL_VER}-${KERNEL_ARCH}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 1 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+Module dkms_replace_test/2.0 already installed on kernel ${KERNEL_VER} (${KERNEL_ARCH}), skip. You may override by specifying --force.
+EOF
+# This does not keep it from being uninstalled, as it may be the cause
+PATH="${tmpdir}:${PATH}" run_with_expected_error 1 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting ${replaced_module}
+Restoring archived original module ${replaced_module}
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+EOF
+# It goes on with the next kernel, but still fails
+PATH="${tmpdir}:${PATH}" run_with_expected_error 1 dkms uninstall -k "${KERNEL_VER}" -k "${KERNEL_VER}-other" -m dkms_replace_test -v 2.0 << EOF
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER}-other (${KERNEL_ARCH}). Skipping...
+EOF
+rm "${tmpdir}/depmod"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+
+echo 'Uninstalling it after another path of the modules directory was configured'
+for state in recorded unrecorded; do
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    # Older versions did not write down what they installed
+    [[ ${state} = recorded ]] || rm -f "${built_module%/module/*}/.installed_modules"
+    ln -s /lib/modules "${tmpdir}/modules"
+    echo "install_tree=\"${tmpdir}/modules\"" > /etc/dkms/framework.conf.d/dkms_test_framework.conf
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    rm "${tmpdir}/modules" /etc/dkms/framework.conf.d/dkms_test_framework.conf
+    run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+    if [[ -e ${archived_module%/*} ]]; then
+        echo >&2 "Error: ${archived_module} was not restored"
+        exit 1
+    fi
+done
+
+echo 'Installing it after an installation with symlink_modules was interrupted'
+echo 'symlink_modules="yes"' > /etc/dkms/framework.conf.d/dkms_test_framework.conf
+interrupt_replace_test
+create_failing_command readlink "${replaced_module}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+readlink: simulated error
+Running depmod... done.
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+EOF
+rm "${tmpdir}/readlink"
+# It does not matter whether the modules were written down
+rm "${archived_module%/*}/.installing"
+create_failing_command stat "*${replaced_module}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+stat: simulated error
+
+Error! Cannot undo a previous install that is incomplete.
+EOF
+rm "${tmpdir}/stat"
+create_failing_command mv "*\\ ${replaced_module}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+mv: simulated error
+Warning: The original module is still in ${archived_module}
+Running depmod... done.
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+EOF
+rm "${tmpdir}/mv"
+# There is always one
+cmp "${built_module}" "${replaced_module}"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+if [[ $(readlink "${replaced_module}") != "${built_module}" ]]; then
+    echo >&2 "Error: ${replaced_module} is not a link to ${built_module}"
+    exit 1
+fi
+
+echo 'Keeping a file that has replaced a link of its own'
+# Not even if it is empty, or has the target of the link in it
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+for content in "" "${built_module}"; do
+    interrupt_replace_test
+    touch "${tmpdir}/reference"
+    touch -h -r "${replaced_module}" "${tmpdir}/reference"
+    rm "${replaced_module}"
+    [[ ! ${content} ]] && : > "${replaced_module}" || echo "${content}" > "${replaced_module}"
+    touch -r "${tmpdir}/reference" "${replaced_module}"
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ ! -f ${replaced_module} || $(cat "${replaced_module}") != "${content}" || ! -f ${archived_module}.old ]]; then
+        echo >&2 "Error: ${replaced_module} or the original module was lost"
+        exit 1
+    fi
+    mv "${archived_module}.old" "${replaced_module}"
+done
+rm "${tmpdir}/reference"
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+
+echo 'Uninstalling it after an older version has archived a link of its own'
+rm "${installed_list}"
+mkdir "${archived_module%/*}/collisions"
+mv "${archived_module}" "${archived_module}.origin" "${archived_module%/*}/collisions"
+ln -s "${built_module}" "${archived_module}"
+# This can be the same directory with another name
+echo "$(readlink -f "${replaced_module%/*}")/${replaced_module##*/}" > "${archived_module}.origin"
+# shellcheck disable=SC2016
+create_failing_command readlink "${archived_module}" 'rm "$0"; exit 1'
+if PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+    echo >&2 'Error: a failing readlink was ignored'
+    exit 1
+fi
+rm -f "${tmpdir}/readlink"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ -L ${replaced_module} || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${replaced_module} was not restored"
+    exit 1
+fi
+if [[ $(readlink "${other_link}") != "${built_module}" ]]; then
+    echo >&2 "Error: ${other_link} was deleted"
+    exit 1
+fi
+rm "${other_link}"
+
+echo 'Undoing an installation after an older version has archived a link of its own'
+mkdir -p "${archived_module%/*}"
+ln -s "${built_module}" "${archived_module}"
+echo "${replaced_module}" > "${archived_module}.origin"
+echo "older ${replaced_module}" > "${archived_module%/*}/.installing"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ -L ${replaced_module} || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: the link to ${built_module} was not deleted"
+    exit 1
+fi
+# Any other link is not one of its own, also if none of the directories is there now
+other_module="/lib/modules/${KERNEL_VER}/no_such_directory/${replaced_module##*/}"
+mkdir -p "${archived_module%/*}"
+ln -s "${built_module}" "${archived_module}"
+echo "${other_module}" > "${archived_module}.origin"
+echo "older ${other_module/no_such/another}" > "${archived_module%/*}/.installing"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(readlink "${other_module}") != "${built_module}" ]]; then
+    echo >&2 "Error: ${other_module} was not restored"
+    exit 1
+fi
+rm -r "${other_module%/*}"
+
+echo 'Installing it in the place of a link to the built module'
+mv "${replaced_module}" "${tmpdir}/original_module"
+ln -s "${built_module}" "${replaced_module}"
+# This is the same path
+ADDON_MODULES_DIR="${expected_dest_loc/\//\/\/}/" \
+    run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(readlink "${replaced_module}") != "${built_module}" ]]; then
+    echo >&2 "Error: the link to ${built_module} was not restored"
+    exit 1
+fi
+rm "${replaced_module}"
+# Nothing is left behind if this gets interrupted, also if there was no other module
+interrupt_replacing() {
+    # shellcheck disable=SC2016
+    create_failing_command "$1" "$2" \
+        'if [ "${0##*/}" = cp ]; then for file; do :; done; echo incomplete > "$file"; fi; kill -KILL $PPID; exit 1'
+    if PATH="${tmpdir}:${PATH}" dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+        echo >&2 'Error: the installation was not interrupted'
+        exit 1
+    fi
+    rm "${tmpdir}/$1"
+}
+interrupt_replacing cp "*\\ ${replaced_module}.dkms-new-*"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if compgen -G "${replaced_module}.dkms-new-*" > /dev/null; then
+    echo >&2 "Error: temporary copy remains next to ${replaced_module}"
+    exit 1
+fi
+mkdir -p "${replaced_module%/*}"
+mv "${tmpdir}/original_module" "${replaced_module}"
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+rm /etc/dkms/framework.conf.d/dkms_test_framework.conf
+
+echo 'Interrupting the restoration of the original module'
+original_sum=$(sha256sum < "${archived_module}")
+interrupt_copying() {
+    # shellcheck disable=SC2016
+    create_failing_command cp '*/original_module/*' 'for file; do :; done; echo incomplete > "$file"; kill -KILL $PPID; exit 1'
+    if PATH="${tmpdir}:${PATH}" dkms "$1" -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+        echo >&2 "Error: dkms $1 was not interrupted"
+        exit 1
+    fi
+    rm "${tmpdir}/cp"
+}
+interrupt_copying uninstall
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" ]] || compgen -G "${replaced_module}.dkms-new-*" > /dev/null; then
+    echo >&2 "Error: ${replaced_module} was not restored"
+    exit 1
+fi
+
+echo 'Interrupting the archiving of the original module'
+interrupt_copying install
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: the installation was not undone"
+    exit 1
+fi
+interrupt_copying install
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Running depmod... done.
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+if [[ $(sha256sum < "${archived_module}") != "${original_sum}" ]] || compgen -G "${archived_module}.dkms-new-*" > /dev/null; then
+    echo >&2 "Error: ${replaced_module} was not archived"
+    exit 1
+fi
+
+echo 'Interrupting the replacement of the original module'
+# There is always one
+for failing in "cp *\\ ${replaced_module}.dkms-new-*" "mv *\\ ${replaced_module}"; do
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    interrupt_replacing "${failing%% *}" "${failing#* }"
+    if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" ]]; then
+        echo >&2 "Error: ${replaced_module} is not the original one"
+        exit 1
+    fi
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" ]] || compgen -G "${replaced_module}.dkms-new-*" > /dev/null; then
+        echo >&2 "Error: the installation was not undone"
+        exit 1
+    fi
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+done
+
+echo 'Installing another DKMS package after the restoration was interrupted'
+# The other package would clean this up if it was installed already
+dkms uninstall -k "${KERNEL_VER}" -m dkms_test -v 1.0 > /dev/null
+# What is left behind can be a link. Do not write to the file that it points to.
+echo 'another module' > "${tmpdir}/linked_module"
+ln -sf "${tmpdir}/linked_module" "${archived_module}"
+# shellcheck disable=SC2016
+create_failing_command mv "*\\ ${replaced_module}" 'kill -KILL $PPID; exit 1'
+if PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+    echo >&2 'Error: the uninstallation was not interrupted'
+    exit 1
+fi
+rm "${tmpdir}/mv"
+if [[ $(readlink "${replaced_module}".dkms-new-*) != "${tmpdir}/linked_module" ]]; then
+    echo >&2 "Error: ${replaced_module}.dkms-new is not the link"
+    exit 1
+fi
+dkms install --force -k "${KERNEL_VER}" -m dkms_test -v 1.0 > /dev/null
+if [[ $(cat "${archived_module}") != 'another module' || $(sha256sum < "${replaced_module}") != "${original_sum}" ]]; then
+    echo >&2 "Error: ${tmpdir}/linked_module was overwritten or ${replaced_module} was not installed"
+    exit 1
+fi
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+rm -rf /var/lib/dkms/dkms_replace_test/original_module /var/lib/dkms/dkms_test/original_module
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+
+echo 'Failing to restore the original module'
+create_failing_command mv "*\\ ${replaced_module}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting ${replaced_module}
+Restoring archived original module ${replaced_module}
+mv: simulated error
+Warning: The original module is still in ${archived_module}
+Running depmod... done.
+
+Error! Failed to uninstall dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}).
+Fix the cause shown above, then try again.
+EOF
+rm "${tmpdir}/mv"
+# There is always one
+cmp "${built_module}" "${replaced_module}"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Finishing an uninstall that was interrupted.
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+
+echo 'Interrupting the uninstallation, and running any other command then'
+# The result is the same as after a complete uninstallation
+interrupt_uninstalling() {
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    # shellcheck disable=SC2016
+    create_failing_command rm "*${active_link}*" "$(command -v rm)"' "$@"; kill -KILL $PPID; exit 1'
+    if PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+        echo >&2 'Error: the uninstallation was not interrupted'
+        exit 1
+    fi
+    rm "${tmpdir}/rm"
+    cmp "${built_module}" "${replaced_module}"
+}
+finished="Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Finishing an uninstall that was interrupted.
+Restoring archived original module ${replaced_module}
+Running depmod... done."
+interrupt_uninstalling
+run_status_with_expected_output 'dkms_replace_test' << EOF
+dkms_replace_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: built (Original modules exist)
+EOF
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+${finished}
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+interrupt_uninstalling
+run_with_expected_output dkms unbuild -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+${finished}
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+dkms build -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+# Also another version. This one has the same modules.
+cp -R /usr/src/dkms_replace_test-2.0 /usr/src/dkms_replace_test-3.0
+sed -i 's/"2.0"/"3.0"/' /usr/src/dkms_replace_test-3.0/{dkms.conf,dkms_test.c}
+dkms build -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0 > /dev/null 2>&1
+interrupt_uninstalling
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0 << EOF
+${finished}
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+dkms remove -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0 > /dev/null
+interrupt_uninstalling
+dkms add -m dkms_replace_test -v 3.0 > /dev/null
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0 << EOF
+${finished}
+Module dkms_replace_test/3.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+
+echo 'Running a command that quits early after an interruption'
+# It has to finish that first, whatever the reason is that it has nothing to do
+run_after_interruption() {
+    # $1: expected exit status
+    # $2...: command
+    local interrupt
+    local status
+    for interrupt in interrupt_replace_test interrupt_uninstalling; do
+        "${interrupt}"
+        status=0
+        "${@:2}" > "${tmpdir}/output" 2>&1 || status=$?
+        if [[ ${status} != "$1" || $(sha256sum < "${replaced_module}") != "${original_sum}" ||
+              -e ${archived_module%/*} ||
+              -e /var/lib/dkms/depmod-pending-${KERNEL_VER}-${KERNEL_ARCH} ]]; then
+            echo >&2 "Error: ${interrupt} was not undone by '${*:2}' (status ${status})"
+            cat >&2 "${tmpdir}/output"
+            exit 1
+        fi
+    done
+    rm "${tmpdir}/output"
+}
+conf_3=/usr/src/dkms_replace_test-3.0/dkms.conf
+cp "${conf_3}" "${tmpdir}/dkms.conf"
+echo 'BUILD_EXCLUSIVE_KERNEL="^none$"' >> "${conf_3}"
+run_after_interruption 77 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0
+# 77 is not an error if it has several kernels to do, so it must not hide this one
+interrupt_replace_test
+create_failing_command depmod '*'
+PATH="${tmpdir}:${PATH}" run_with_expected_error 1 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+Warning: The /var/lib/dkms/dkms_replace_test/3.0/${KERNEL_VER}/${KERNEL_ARCH}/dkms.conf
+for module dkms_replace_test/3.0 includes BUILD_EXCLUSIVE directives
+which do not match this kernel/arch/config for any modules.
+This indicates that it should not be built.
+EOF
+rm "${tmpdir}/depmod"
+run_after_interruption 0 dkms autoinstall -k "${KERNEL_VER}"
+{ cat "${tmpdir}/dkms.conf"; echo 'MAKE="false"'; } > "${conf_3}"
+run_after_interruption 10 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0
+run_after_interruption 11 dkms autoinstall -k "${KERNEL_VER}"
+{ cat "${tmpdir}/dkms.conf"; echo 'AUTOINSTALL=""'; } > "${conf_3}"
+run_after_interruption 0 dkms autoinstall -k "${KERNEL_VER}"
+cp "${tmpdir}/dkms.conf" "${conf_3}"
+touch /etc/dkms/no-autoinstall
+run_after_interruption 0 dkms autoinstall -k "${KERNEL_VER}"
+rm /etc/dkms/no-autoinstall
+run_after_interruption 0 dkms match --templatekernel=fake_kernel -k "${KERNEL_VER}"
+run_after_interruption 3 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 4.0
+mv /usr/src/dkms_replace_test-3.0 "${tmpdir}/"
+run_after_interruption 4 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0
+mv "${tmpdir}/dkms_replace_test-3.0" /usr/src/
+rm "${tmpdir}/dkms.conf"
+
+# dkms only finds out which module this is when it adds it
+dkms remove -m dkms_replace_test -v 3.0 --all > /dev/null
+echo 'BUILD_EXCLUSIVE_KERNEL="^none$"' >> "${conf_3}"
+interrupt_replace_test
+run_with_expected_error 77 dkms install -k "${KERNEL_VER}" /usr/src/dkms_replace_test-3.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+Creating symlink /var/lib/dkms/dkms_replace_test/3.0/source -> /usr/src/dkms_replace_test-3.0
+
+Warning: The /var/lib/dkms/dkms_replace_test/3.0/${KERNEL_VER}/${KERNEL_ARCH}/dkms.conf
+for module dkms_replace_test/3.0 includes BUILD_EXCLUSIVE directives
+which do not match this kernel/arch/config for any modules.
+This indicates that it should not be built.
+EOF
+run_after_interruption 3 dkms install -k "${KERNEL_VER}" /usr/src/dkms_replace_test-3.0
+dkms mktarball -m dkms_replace_test -v 3.0 --source-only --archive "${tmpdir}/3.0.tar.gz" > /dev/null
+run_after_interruption 8 dkms install -k "${KERNEL_VER}" "${tmpdir}/3.0.tar.gz"
+rm "${tmpdir}/3.0.tar.gz"
+# If it can't find out, nothing must have changed. So depmod must not run either.
+interrupt_replace_test
+if dkms install -k "${KERNEL_VER}" /usr/src/no_such_directory > /dev/null 2>&1 ||
+   [[ ! -e /var/lib/dkms/depmod-pending-${KERNEL_VER}-${KERNEL_ARCH} ]]; then
+    echo >&2 'Error: dkms install has worked for a directory that does not exist, or has run depmod'
+    exit 1
+fi
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+
+echo 'Running another command while it gets installed or uninstalled'
+# dkms can only wait for another one if /proc shows which process has the lock
+if [[ -e /proc/self/fdinfo ]]; then
+# This is not an interruption, so the other one has to wait. It is started before, as
+# it would be taken for a part of that command otherwise, like in a script of a package.
+run_with_another_command() {
+    # $1: command that dkms runs when the other one starts
+    # $2: pattern of its arguments
+    # $3: other command
+    # $4...: command
+    local other_pid
+    local status=0
+    (
+        until [[ -e ${tmpdir}/started ]]; do sleep 0.1; done
+        other_status=0
+        $3 -k "${KERNEL_VER}" > "${tmpdir}/output_other" 2>&1 || other_status=$?
+        echo "status ${other_status}" >> "${tmpdir}/output_other"
+    ) &
+    other_pid=$!
+    cat > "${tmpdir}/$1" << EOF
+#!/bin/sh
+case "\$*" in
+    $2)
+        touch "${tmpdir}/started"
+        until grep -qs -e '^Waiting for' -e '^status' "${tmpdir}/output_other"; do sleep 0.1; done
+        ;;
+esac
+exec "$(command -v "$1")" "\$@"
+EOF
+    chmod +x "${tmpdir}/$1"
+    PATH="${tmpdir}:${PATH}" "${@:4}" > "${tmpdir}/output" 2>&1 || status=$?
+    touch "${tmpdir}/started"
+    wait "${other_pid}"
+    if [[ ${status} != 0 || $(head -n 1 "${tmpdir}/output_other") != "Waiting for another dkms process." ||
+          $(tail -n 1 "${tmpdir}/output_other") != "status 0" ]]; then
+        echo >&2 "Error: '${*:4}' failed (status ${status}), or '$3' did not wait for it"
+        cat >&2 "${tmpdir}/output" "${tmpdir}/output_other"
+        exit 1
+    fi
+    rm "${tmpdir}/$1" "${tmpdir}/started" "${tmpdir}/output" "${tmpdir}/output_other"
+}
+for other_command in 'dkms autoinstall' 'dkms match --templatekernel=fake_kernel'; do
+    touch /etc/dkms/no-autoinstall
+    run_with_another_command mv "*\\ ${replaced_module}" "${other_command}" \
+        dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0
+    rm /etc/dkms/no-autoinstall
+    cmp "${built_module}" "${replaced_module}"
+    run_with_another_command rm "*/kernel-${KERNEL_VER}-${KERNEL_ARCH}" \
+        'dkms install -m dkms_replace_test -v 2.0' \
+        dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0
+    cmp "${built_module}" "${replaced_module}"
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" || -e ${archived_module%/*} ]]; then
+        echo >&2 "Error: ${replaced_module} was not restored"
+        exit 1
+    fi
+done
+
+# The other one must not wait only while this one changes the modules. What this one
+# has found out before also has to stay true, like which version is installed.
+sed -i '/^BUILD_EXCLUSIVE_KERNEL=/d' "${conf_3}"
+run_with_another_command modinfo '*' 'dkms install -m dkms_replace_test -v 3.0' \
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0
+cmp "${built_module/2.0/3.0}" "${replaced_module}"
+dkms unbuild -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0 > /dev/null
+echo 'BUILD_EXCLUSIVE_KERNEL="^none$"' >> "${conf_3}"
+run_with_another_command rm "*/2.0/${KERNEL_VER}/${KERNEL_ARCH}" 'dkms install -m dkms_replace_test -v 2.0' \
+    dkms unbuild -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0
+cmp "${built_module}" "${replaced_module}"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+# Only the one that has created this file can delete it
+run_with_another_command rm '*/depmod-pending-*' 'dkms uninstall -m dkms_replace_test -v 2.0' \
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0
+if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${replaced_module} was not restored"
+    exit 1
+fi
+fi
+
+# Not every user can keep dkms waiting
+if [[ $(stat -c %a /run/dkms.lock) != 600 ]]; then
+    echo >&2 'Error: other users can open /run/dkms.lock'
+    exit 1
+fi
+
+# Without the lock, it must not go on
+# shellcheck disable=SC2016
+for flock_error in 'exit 2' 'kill -KILL $$'; do
+    printf '#!/bin/sh\n%s\n' "${flock_error}" > "${tmpdir}/flock"
+    chmod +x "${tmpdir}/flock"
+    if PATH="${tmpdir}:${PATH}" timeout 60 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > "${tmpdir}/output" 2>&1 ||
+       ! grep -q '^Error! Cannot lock' "${tmpdir}/output" || [[ -e ${active_link} ]]; then
+        echo >&2 "Error: it does not notice if flock fails (${flock_error})"
+        cat >&2 "${tmpdir}/output"
+        exit 1
+    fi
+done
+rm "${tmpdir}/flock" "${tmpdir}/output"
+
+# If it gets killed, the command that it was running keeps the lock until it is done
+cat > "${tmpdir}/depmod" << EOF
+#!/bin/sh
+dkms_pid=\$(cat /run/dkms.lock)
+kill "\${dkms_pid}"
+while kill -0 "\${dkms_pid}" 2> /dev/null; do sleep 0.1; done
+status=0
+flock -n /run/dkms.lock true || status=\$?
+echo "status \${status}" > "${tmpdir}/output"
+EOF
+chmod +x "${tmpdir}/depmod"
+(PATH="${tmpdir}:${PATH}" dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1) || true
+until grep -qs '^status' "${tmpdir}/output"; do sleep 0.1; done
+if [[ $(cat "${tmpdir}/output") != "status 1" ]]; then
+    echo >&2 "Error: the lock was gone while depmod was still running"
+    exit 1
+fi
+rm "${tmpdir}/depmod" "${tmpdir}/output"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+
+if [[ -e /proc/self/fdinfo ]]; then
+# If a script of the package runs dkms, that must not wait. And if it leaves a process
+# behind, the next command must not wait for that.
+cat > /usr/src/dkms_replace_test-2.0/run_dkms.sh << EOF
+#!/bin/sh
+sleep 300 > /dev/null 2>&1 &
+echo "\$!" > "${tmpdir}/sleep_pid"
+exec timeout 60 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0
+EOF
+chmod +x /usr/src/dkms_replace_test-2.0/run_dkms.sh
+echo 'POST_INSTALL="run_dkms.sh"' >> /usr/src/dkms_replace_test-2.0/dkms.conf
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+sed -i '/^POST_INSTALL=/d' /usr/src/dkms_replace_test-2.0/dkms.conf
+if ! timeout 60 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null; then
+    echo >&2 'Error: dkms has waited for a process that a script has left behind'
+    exit 1
+fi
+kill "$(cat "${tmpdir}/sleep_pid")"
+rm "${tmpdir}/sleep_pid"
+cmp "${built_module}" "${replaced_module}"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+
+# It must not wait either if the dkms that has started the script got killed, as the
+# script itself keeps the lock then
+cat > /usr/src/dkms_replace_test-2.0/run_dkms.sh << EOF
+#!/bin/sh
+kill -KILL "\$(cat /run/dkms.lock)"
+timeout 60 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > "${tmpdir}/output" 2>&1
+echo "status \$?" >> "${tmpdir}/output"
+EOF
+echo 'POST_INSTALL="run_dkms.sh"' >> /usr/src/dkms_replace_test-2.0/dkms.conf
+(dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1) || true
+until grep -qs '^status' "${tmpdir}/output"; do sleep 0.1; done
+if [[ $(tail -n 1 "${tmpdir}/output") != "status 0" ]] || grep '^Waiting' "${tmpdir}/output"; then
+    echo >&2 'Error: dkms has waited for the script that is running it'
+    cat >&2 "${tmpdir}/output"
+    exit 1
+fi
+rm "${tmpdir}/output"
+sed -i '/^POST_INSTALL=/d' /usr/src/dkms_replace_test-2.0/dkms.conf
+
+# The same if the script replaces itself with dkms: that one has the lock itself then. If
+# it is not dkms that has locked the file, there can be anything in it.
+for content in "" self; do
+    # shellcheck disable=SC2016
+    if ! timeout 60 sh -c 'exec 9> /run/dkms.lock; flock 9; echo "$2" >&9; exec dkms install -k "$1" -m dkms_replace_test -v 2.0' \
+         sh "${KERNEL_VER}" "${content}" > "${tmpdir}/output" 2>&1 || grep '^Waiting' "${tmpdir}/output"; then
+        echo >&2 "Error: dkms has waited for itself (${content})"
+        cat >&2 "${tmpdir}/output"
+        exit 1
+    fi
+    rm "${tmpdir}/output"
+done
+fi
+
+# If it cannot find that out, it must not wait forever
+create_failing_command grep '*FLOCK*'
+PATH="${tmpdir}:${PATH}" run_with_expected_error 1 timeout 60 flock /run/dkms.lock \
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+
+Error! Another dkms process is running.
+Cannot find out if it waits for this one, as /proc does not show who has a lock.
+EOF
+rm "${tmpdir}/grep"
+
+if [[ -e /proc/self/fdinfo ]]; then
+# But not if just its number is still in the file, from an earlier process. This can also
+# be the number of a parent that has the file open, but not the lock.
+# shellcheck disable=SC2016
+for script in 'echo "$$" > /run/dkms.lock; exec dkms uninstall -k "$1" -m dkms_replace_test -v 2.0' \
+              'echo "$$" > /run/dkms.lock; exec 9< /run/dkms.lock; dkms uninstall -k "$1" -m dkms_replace_test -v 2.0; exit $?'; do
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    flock /run/dkms.lock sh -c 'touch "$1/started"; until grep -qs -e "^Waiting" -e "^status" "$1/output"; do sleep 0.1; done' \
+        sh "${tmpdir}" &
+    until [[ -e ${tmpdir}/started ]]; do sleep 0.1; done
+    timeout 60 sh -c "${script}" sh "${KERNEL_VER}" > "${tmpdir}/output" 2>&1 || true
+    echo 'status' >> "${tmpdir}/output"
+    if [[ $(head -n 1 "${tmpdir}/output") != "Waiting for another dkms process." || -e ${active_link} ]]; then
+        echo >&2 "Error: dkms did not wait, although another process has the lock (${script})"
+        cat >&2 "${tmpdir}/output"
+        exit 1
+    fi
+    rm "${tmpdir}/started" "${tmpdir}/output"
+done
+
+# But if the script has left it behind, nobody waits for it, so it has to wait
+cat > /usr/src/dkms_replace_test-2.0/run_dkms.sh << EOF
+#!/bin/sh
+(
+    while kill -0 "\$\$" 2> /dev/null; do sleep 0.1; done
+    timeout 60 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0
+    printf '\nstatus %s\n' "\$?"
+) > "${tmpdir}/output" 2>&1 &
+EOF
+echo 'POST_INSTALL="run_dkms.sh"' >> /usr/src/dkms_replace_test-2.0/dkms.conf
+cat > "${tmpdir}/depmod" << EOF
+#!/bin/sh
+until grep -q -e '^Waiting' -e '^status' "${tmpdir}/output"; do sleep 0.1; done
+exec "$(command -v depmod)" "\$@"
+EOF
+chmod +x "${tmpdir}/depmod"
+PATH="${tmpdir}:${PATH}" dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+until grep -q '^status' "${tmpdir}/output"; do sleep 0.1; done
+if [[ $(head -n 1 "${tmpdir}/output") != "Waiting for another dkms process." ||
+      $(tail -n 1 "${tmpdir}/output") != "status 0" ]]; then
+    echo >&2 'Error: a dkms that a script has left behind did not wait'
+    cat >&2 "${tmpdir}/output"
+    exit 1
+fi
+rm "${tmpdir}/depmod" "${tmpdir}/output"
+sed -i '/^POST_INSTALL=/d' /usr/src/dkms_replace_test-2.0/dkms.conf
+
+# The scripts in an RPM run dkms, too. This one gives the lock away for them, so they
+# have to wait if somebody else has got it.
+cat > "${tmpdir}/rpm" << EOF
+#!/bin/sh
+[ "\$1" = -Uvh ] || exit 1
+flock /run/dkms.lock sh -c 'touch "${tmpdir}/started"; until grep -qs -e "^Waiting" -e "^status" "${tmpdir}/output"; do sleep 0.1; done' &
+until [ -e "${tmpdir}/started" ]; do sleep 0.1; done
+timeout 60 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > "${tmpdir}/output" 2>&1
+echo "status \$?" >> "${tmpdir}/output"
+EOF
+chmod +x "${tmpdir}/rpm"
+touch "${tmpdir}/test.rpm"
+PATH="${tmpdir}:${PATH}" dkms ldtarball "${tmpdir}/test.rpm" -k "${KERNEL_VER}" > /dev/null
+if [[ $(head -n 1 "${tmpdir}/output") != "Waiting for another dkms process." ||
+      $(tail -n 1 "${tmpdir}/output") != "status 0" ]]; then
+    echo >&2 'Error: dkms did not wait while rpm was running it'
+    cat >&2 "${tmpdir}/output"
+    exit 1
+fi
+rm "${tmpdir}/rpm" "${tmpdir}/test.rpm" "${tmpdir}/started" "${tmpdir}/output"
+cmp "${built_module}" "${replaced_module}"
+
+# What it installs that way must not get mixed up with another version
+cat > /usr/src/dkms_replace_test-2.0/run_dkms.sh << EOF
+#!/bin/sh
+exec timeout 60 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0
+EOF
+echo 'POST_REMOVE="run_dkms.sh"' >> /usr/src/dkms_replace_test-2.0/dkms.conf
+sed -i '/^BUILD_EXCLUSIVE_KERNEL=/d' "${conf_3}"
+if dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0 > "${tmpdir}/output" 2>&1 ||
+   ! grep -q '^Error! Another dkms command has changed dkms_replace_test in the meantime' "${tmpdir}/output"; then
+    echo >&2 'Error: two versions got installed at the same time'
+    cat >&2 "${tmpdir}/output"
+    exit 1
+fi
+rm "${tmpdir}/output"
+cmp "${built_module}" "${replaced_module}"
+dkms unbuild -k "${KERNEL_VER}" -m dkms_replace_test -v 3.0 > /dev/null
+echo 'BUILD_EXCLUSIVE_KERNEL="^none$"' >> "${conf_3}"
+sed -i '/^POST_REMOVE=/d' /usr/src/dkms_replace_test-2.0/dkms.conf
+rm /usr/src/dkms_replace_test-2.0/run_dkms.sh
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${replaced_module} was not restored"
+    exit 1
+fi
+fi
+
+# A script of the package can also get interrupted. The next command has to undo that, so this
+# one must not start over.
+cat > /usr/src/dkms_replace_test-2.0/interrupted.sh << EOF
+#!/bin/sh
+mkdir -p "${archived_module%/*}"
+echo "older ${replaced_module}" > "${archived_module%/*}/.installing"
+EOF
+chmod +x /usr/src/dkms_replace_test-2.0/interrupted.sh
+echo 'PRE_INSTALL="interrupted.sh"' >> /usr/src/dkms_replace_test-2.0/dkms.conf
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running the pre_install script:
+
+Error! Another dkms command has changed dkms_replace_test in the meantime. Try again.
+EOF
+sed -i '/^PRE_INSTALL=/d' /usr/src/dkms_replace_test-2.0/dkms.conf
+rm /usr/src/dkms_replace_test-2.0/interrupted.sh
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${replaced_module} was not restored"
+    exit 1
+fi
+
+echo 'Failing to undo an interrupted installation when all modules get installed'
+interrupt_replace_test
+create_failing_command mv "*\\ ${replaced_module}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms match --templatekernel=fake_kernel -k "${KERNEL_VER}" << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+mv: simulated error
+Warning: The original module is still in ${archived_module}
+Running depmod... done.
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+EOF
+PATH="${tmpdir}:${PATH}" run_with_expected_error 11 dkms autoinstall -k "${KERNEL_VER}" << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+mv: simulated error
+Warning: The original module is still in ${archived_module}
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+Running depmod... done.
+Autoinstall on ${KERNEL_VER} succeeded for module(s) dkms_test.
+Autoinstall on ${KERNEL_VER} failed for module(s) dkms_replace_test(6).
+
+Error! One or more modules failed to install during autoinstall.
+Refer to previous errors for more information.
+EOF
+# If it doesn't know before which module this is, it must not add or replace anything
+dkms mktarball -m dkms_replace_test -v 3.0 --source-only --archive "${tmpdir}/source.tar.gz" > /dev/null
+dkms mktarball -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 --binaries-only --archive "${tmpdir}/binaries.tar.gz" > /dev/null
+dkms remove -m dkms_replace_test -v 3.0 --all > /dev/null
+cp -R /usr/src/dkms_replace_test-3.0 "${tmpdir}/source"
+touch /usr/src/dkms_replace_test-3.0/still_there "${built_module%/module/*}/still_there"
+for source in source source.tar.gz binaries.tar.gz; do
+    status=0
+    PATH="${tmpdir}:${PATH}" dkms install --force -k "${KERNEL_VER}" "${tmpdir}/${source}" > "${tmpdir}/output" 2>&1 || status=$?
+    if [[ ${status} != 6 || -e /var/lib/dkms/dkms_replace_test/3.0 ||
+          ! -e /usr/src/dkms_replace_test-3.0/still_there || ! -e ${built_module%/module/*}/still_there ]]; then
+        echo >&2 "Error: ${source} was added after an error (status ${status})"
+        cat >&2 "${tmpdir}/output"
+        exit 1
+    fi
+done
+rm -r "${tmpdir}/mv" "${tmpdir}/output" "${tmpdir}/source" "${tmpdir}/source.tar.gz" "${tmpdir}/binaries.tar.gz" \
+    "${built_module%/module/*}/still_there" /usr/src/dkms_replace_test-3.0
+interrupt_uninstalling
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+${finished}
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+if [[ $(sha256sum < "${replaced_module}") != "${original_sum}" || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${replaced_module} was not restored"
+    exit 1
+fi
+# If only the empty directories were not deleted, there is nothing to finish
+mkdir -p "${archived_module%/*}/collisions${replaced_module%/*}"
+dkms match --templatekernel=fake_kernel -k "${KERNEL_VER}" > /dev/null
+if [[ -e /var/lib/dkms/dkms_replace_test/original_module ]]; then
+    echo >&2 'Error: the empty directories were not deleted'
+    exit 1
+fi
+mkdir -p "${archived_module%/*}"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+
+echo 'Keeping the archived module if something overwrites the other one meanwhile'
+# It may not be a link to the module that is still in place
+interrupt_replacing cp "*\\ ${replaced_module}.dkms-new-*"
+cp -p "${archived_module}" "${tmpdir}/original_module"
+echo 'another module' > "${replaced_module}"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Warning: Not restoring ${replaced_module}, as there is a different one now.
+The archived original module is left in ${archived_module}.old
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+cmp "${tmpdir}/original_module" "${archived_module}.old"
+mv "${tmpdir}/original_module" "${replaced_module}"
+rm -r "${archived_module%/*}"
+
+echo 'Restoring a link that has replaced the original module'
+# It is relative, so it is broken while it is archived
+mv "${replaced_module}" "${replaced_module%/*}/original_module"
+ln -s original_module "${replaced_module}"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting ${replaced_module}
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+EOF
+if [[ $(readlink "${replaced_module}") != original_module || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${replaced_module} was not restored"
+    exit 1
+fi
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+# It is there already if this got interrupted
+ln -sf original_module "${replaced_module}"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${archived_module} was kept, but it is the same"
+    exit 1
+fi
+
+echo 'Keeping a link that was created in the place of the original one'
+other_module="${built_module%/*}/another_module"
+echo 'another module' > "${other_module}"
+for old in "${archived_module}.old" "${archived_module}.old.old"; do
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    ln -sf "${other_module}" "${replaced_module}"
+    run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Keeping ${replaced_module}, as it cannot be identified as ours.
+Warning: Not restoring ${replaced_module}, as there is a different one now.
+The archived original module is left in ${old}
+Running depmod... done.
+EOF
+    if [[ $(readlink "${replaced_module}") != "${other_module}" || $(readlink "${archived_module}.old") != original_module ]]; then
+        echo >&2 "Error: ${replaced_module} or ${archived_module}.old was overwritten"
+        exit 1
+    fi
+    ln -sf original_module "${replaced_module}"
+done
+# Keep broken links, including one to another version.
+rm "${other_module}"
+for other_module in "${other_module}" "${built_module/2.0/1.0}"; do
+    rm -r "${archived_module%/*}"
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    ln -sf "${other_module}" "${replaced_module}"
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ $(readlink "${replaced_module}") = "${other_module}" ]]; then
+        mv "${archived_module}.old" "${replaced_module}"
+    fi
+    if [[ $(readlink "${replaced_module}") != original_module ]]; then
+        echo >&2 "Error: ${replaced_module} was overwritten or not restored (${other_module})"
+        exit 1
+    fi
+done
+mv "${replaced_module%/*}/original_module" "${replaced_module}"
+
+echo 'Replacing it if there is a link with the same name in another directory'
+other_link="/lib/modules/${KERNEL_VER}/extra/${replaced_module##*/}"
+[[ ${expected_dest_loc} != extra ]] || other_link="/lib/modules/${KERNEL_VER}/updates/${replaced_module##*/}"
+mkdir -p "${other_link%/*}"
+# If there is a module in /extra, dkms does not look for a link in /updates
+if [[ ${expected_dest_loc} != extra ]]; then
+    ln -s "${built_module}" "${other_link}"
+    create_failing_command rm "*\\ ${other_link}"
+    PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${other_link}, archiving for uninstallation
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+rm: simulated error
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+
+Error! Deleting '${other_link}' failed
+EOF
+    rm "${tmpdir}/rm"
+    rm "${other_link}"
+    # The second one points to the place of the new module
+    for other_module in "${built_module}" "${replaced_module}"; do
+        ln -s "${other_module}" "${other_link}"
+        run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${other_link}, archiving for uninstallation
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+        if [[ -L ${other_link} ]]; then
+            echo >&2 "Error: ${other_link} was not archived"
+            exit 1
+        fi
+        dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+        if [[ $(readlink "${other_link}") != "${other_module}" || $(sha256sum < "${replaced_module}") != "${original_sum}" ]]; then
+            echo >&2 "Error: ${other_link} or ${replaced_module} was not restored"
+            exit 1
+        fi
+        rm "${other_link}"
+    done
+fi
+ln -f "${replaced_module}" "${other_link}"
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(find "${archived_module%/*}" -name "${replaced_module##*/}" | wc -l) != 2 ]]; then
+    echo >&2 'Error: not every original module was archived once'
+    exit 1
+fi
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+rm "${other_link}"
+rmdir -p --ignore-fail-on-non-empty "${other_link%/*}"
+
+echo 'Replacing it if there is a link next to it with a different compression suffix'
+other_link="${replaced_module%.ko*}.ko"
+[[ ${mod_compression_ext} ]] || other_link+=".xz"
+# The second one could be from symlink_modules, but dkms would not install it
+# with that name
+for other_module in "${tmpdir}/dkms_test.ko" "${built_module/2.0/1.0}"; do
+    mkdir -p "${other_module%/*}"
+    cp "${replaced_module}" "${other_module}"
+    ln -s "${other_module}" "${other_link}"
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ $(readlink "${other_link}") != "${other_module}" || $(sha256sum < "${replaced_module}") != "${original_sum}" ]]; then
+        echo >&2 "Error: ${other_link} or ${replaced_module} was not restored"
+        exit 1
+    fi
+    rm "${other_link}"
+done
+rm -r /var/lib/dkms/dkms_replace_test/1.0
+
+echo 'Replacing a broken link'
+# If it leads to another module or kernel in the DKMS tree, dkms has not installed it
+for link_target in "${built_module%/*}/another_module" "${built_module/${KERNEL_VER}/${KERNEL_VER}-other}" missing; do
+    ln -sf "${link_target}" "${replaced_module}"
+    run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ $(readlink "${replaced_module}") != "${link_target}" ]]; then
+        echo >&2 "Error: ${replaced_module} was not restored"
+        exit 1
+    fi
+done
+
+echo 'Replacing it and a module in another directory'
+other_module="/lib/modules/${KERNEL_VER}/extra/${replaced_module##*/}"
+[[ ${expected_dest_loc} != extra ]] || other_module="/lib/modules/${KERNEL_VER}/updates/${replaced_module##*/}"
+# No matter which one is found first, the broken link must not replace ours before
+# the other one is back. There would not be any module.
+for order in "sort" "sort -r"; do
+    mkdir -p "${other_module%/*}"
+    cp "${tmpdir}/dkms_test.ko" "${other_module}"
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    create_failing_command find '*-name\ *.origin' "$(command -v find) \"\$@\" | ${order}; exit"
+    create_failing_command mv "*\\ ${other_module}"
+    if PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+        echo >&2 'Error: the uninstallation did not fail'
+        exit 1
+    fi
+    cmp "${built_module}" "${replaced_module}"
+    rm "${tmpdir}/find" "${tmpdir}/mv"
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ $(readlink "${replaced_module}") != missing ]] || ! cmp "${tmpdir}/dkms_test.ko" "${other_module}"; then
+        echo >&2 "Error: ${replaced_module} or ${other_module} was not restored"
+        exit 1
+    fi
+    rm "${other_module}"
+done
+# A file with the old temporary name can belong to somebody else.
+mkdir -p "${other_module%/*}"
+cp "${tmpdir}/dkms_test.ko" "${other_module}"
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+mkdir -p "${other_module%/*}"
+cp "${tmpdir}/dkms_test.ko" "${other_module}"
+echo incomplete > "${other_module}.dkms-new"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ ! -e ${other_module} || $(cat "${other_module}.dkms-new") != incomplete ]]; then
+    echo >&2 "Error: ${other_module} was deleted, or ${other_module}.dkms-new was changed"
+    exit 1
+fi
+rm "${other_module}.dkms-new"
+# A link that is there instead is not from dkms, no matter where it leads
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+mkdir -p "${other_module%/*}"
+ln -s "${built_module/2.0/1.0}" "${other_module}"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ $(readlink "${other_module}") != "${built_module/2.0/1.0}" ]]; then
+    echo >&2 "Error: ${other_module} was overwritten"
+    exit 1
+fi
+cmp "${tmpdir}/dkms_test.ko" "$(find "${archived_module%/*}" -name '*.old')"
+rm -r "${archived_module%/*}"
+rm "${other_module}"
+rmdir -p --ignore-fail-on-non-empty "${other_module%/*}"
+mv "${tmpdir}/dkms_test.ko" "${replaced_module}"
+
+echo 'Keeping a module that was installed in the place of the original one'
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+echo 'another module' > "${replaced_module}"
+# Put another file next to the replacement.
+echo incomplete > "${replaced_module}.dkms-new"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Keeping ${replaced_module}, as it cannot be identified as ours.
+Warning: Not restoring ${replaced_module}, as there is a different one now.
+The archived original module is left in ${archived_module}.old
+Running depmod... done.
+EOF
+if [[ $(cat "${replaced_module}") != 'another module' ]]; then
+    echo >&2 "Error: ${replaced_module} was overwritten"
+    exit 1
+fi
+if [[ $(cat "${replaced_module}.dkms-new") != incomplete ]]; then
+    echo >&2 "Error: ${replaced_module}.dkms-new was changed"
+    exit 1
+fi
+rm "${replaced_module}.dkms-new"
+
+echo 'Keeping a link that was created in the place of the installed module'
+# It does not matter what it leads to, that can be deleted at any time. Not even if it is
+# our module, as dkms has copied that.
+mv "${archived_module}.old" "${tmpdir}/old_module"
+for state in missing empty original copy built hard_link link; do
+    echo 'original module' > "${replaced_module}"
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    link_target="${built_module%/*}/another_module"
+    case ${state} in
+        empty) : > "${link_target}" ;;
+        original) echo 'original module' > "${link_target}" ;;
+        copy) cp "${built_module}" "${link_target}" ;;
+        built) link_target="${built_module}" ;;
+        hard_link) ln "${built_module}" "${link_target}" ;;
+        link) ln -s "${built_module}" "${link_target}" ;;
+    esac
+    touch -r "${replaced_module}" "${tmpdir}/reference"
+    ln -sf "${link_target}" "${replaced_module}"
+    touch -h -r "${tmpdir}/reference" "${replaced_module}"
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ $(readlink "${replaced_module}") != "${link_target}" || ! -f ${archived_module}.old ||
+          -L ${archived_module}.old || $(cat "${archived_module}.old") != 'original module' ]]; then
+        echo >&2 "Error: ${replaced_module} or the original module was lost (${state})"
+        exit 1
+    fi
+    rm -f "${replaced_module}" "${archived_module}.old" "${built_module%/*}/another_module" "${tmpdir}/reference"
+done
+mkdir -p "${archived_module%/*}"
+mv "${tmpdir}/old_module" "${archived_module}.old"
+
+echo 'Failing to read a link of its own when it gets uninstalled'
+echo 'symlink_modules="yes"' > /etc/dkms/framework.conf.d/dkms_test_framework.conf
+# On Red Hat and SUSE based distributions, weak-modules would get a list of the
+# links before that, and complain about a broken one
+echo 'NO_WEAK_MODULES="yes"' >> /usr/src/dkms_replace_test-2.0/dkms.conf
+for result in stat readlink; do
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    # shellcheck disable=SC2016
+    create_failing_command "${result}" "*${replaced_module}" 'rm "$0"; exit 1'
+    PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+${result}: simulated error
+
+Error! Cannot read ${replaced_module}
+EOF
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    if [[ -L ${replaced_module} ]]; then
+        echo >&2 "Error: ${replaced_module} was not deleted"
+        exit 1
+    fi
+    mkdir -p "${replaced_module%/*}"
+done
+
+echo 'Keeping what has replaced a link of its own'
+# Only delete the link that dkms has created, also if it is broken. Older versions did not
+# write down which one that was. But they always created it with the same target.
+for state in same broken older_same newer_link file older_link older_hard_link; do
+    dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+    [[ ${state} != older_* ]] || rm "${built_module%/module/*}/.installed_modules"
+    if [[ ${state} = older_same ]]; then
+        # If such a version got interrupted, it can have put back the original module,
+        # which is another link to the same file
+        other_link="/lib/modules/${KERNEL_VER}/another_directory/${replaced_module##*/}"
+        mkdir -p "${archived_module%/*}" "${other_link%/*}"
+        ln -s "${built_module}" "${other_link}"
+        echo "${other_link}" > "${archived_module}.origin"
+    fi
+    result="Keeping ${replaced_module}, as it cannot be identified as ours."
+    case ${state} in
+        *same) result="Deleting ${replaced_module}" ;;
+        broken)
+            result="Deleting ${replaced_module}"
+            mv "${built_module}" "${tmpdir}/built_module"
+            ;;
+        newer_link) ln -sf "${built_module}" "${replaced_module}" ;;
+        file)
+            rm "${replaced_module}"
+            cp "${built_module}" "${replaced_module}"
+            ;;
+        older_link)
+            ln -s "${built_module}" "${tmpdir}/linked_module"
+            ln -sf "${tmpdir}/linked_module" "${replaced_module}"
+            ;;
+        older_hard_link)
+            ln "${built_module}" "${built_module%/*}/another_module"
+            ln -sf "${built_module%/*}/another_module" "${replaced_module}"
+            ;;
+    esac
+    run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+${result}
+Running depmod... done.
+EOF
+    [[ ${state} != broken ]] || mv "${tmpdir}/built_module" "${built_module}"
+    if [[ ${result} = Deleting* && ( -e ${replaced_module} || -L ${replaced_module} ) ]] ||
+       [[ ${result} != Deleting* && ! -e ${replaced_module} ]]; then
+        echo >&2 "Error: ${replaced_module} was not deleted, or it was, but is not from dkms (${state})"
+        exit 1
+    fi
+    [[ ${state} != older_same ]] || rm "${other_link}"
+    rm -f "${replaced_module}" "${tmpdir}/linked_module" "${built_module%/*}/another_module"
+    mkdir -p "${replaced_module%/*}"
+done
+rm /etc/dkms/framework.conf.d/dkms_test_framework.conf
+sed -i '/^NO_WEAK_MODULES=/d' /usr/src/dkms_replace_test-2.0/dkms.conf
+
+echo 'Failing to install it where there is a directory'
+mkdir "${replaced_module}"
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+
+Error! ${replaced_module} is a directory.
+EOF
+rmdir "${replaced_module}"
+
+echo 'Uninstalling it when there is a directory in its place'
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+rm "${replaced_module}"
+mkdir "${replaced_module}"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+rmdir "${replaced_module}"
+
+echo 'Keeping a module that is identical, but was not installed by dkms'
+cp "${built_module}" "${replaced_module}"
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module ${replaced_module} already installed at version 2.0, override by specifying --force
+
+Error! Installation aborted.
+EOF
+cmp "${built_module}" "${replaced_module}"
+
+echo 'Keeping it if the pre_install script fails'
+printf '#!/bin/sh\nexit 1\n' > /usr/src/dkms_replace_test-2.0/fail.sh
+chmod +x /usr/src/dkms_replace_test-2.0/fail.sh
+echo 'PRE_INSTALL="fail.sh"' >> /usr/src/dkms_replace_test-2.0/dkms.conf
+run_with_expected_error 101 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running the pre_install script:
+
+Error! pre_install failed, aborting install.
+You may override by specifying --force.
+EOF
+sed -i '/^PRE_INSTALL=/d' /usr/src/dkms_replace_test-2.0/dkms.conf
+rm /usr/src/dkms_replace_test-2.0/fail.sh
+cmp "${built_module}" "${replaced_module}"
+
+echo 'Undoing an installation after another DKMS package has archived its module and put it back'
+rm "${replaced_module}"
+interrupt_replace_test
+cp -p "${replaced_module}" "${tmpdir}/dkms_test.ko"
+mv "${tmpdir}/dkms_test.ko" "${replaced_module}"
+create_failing_command rm "*\\ ${replaced_module}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+rm: simulated error
+Running depmod... done.
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+EOF
+rm "${tmpdir}/rm"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+if [[ -e ${replaced_module} ]]; then
+    echo >&2 "Error: ${replaced_module} was not deleted"
+    exit 1
+fi
+mkdir -p "${replaced_module%/*}"
+cp "${built_module}" "${replaced_module}"
+
+echo 'Keeping it if it was installed after an interrupted installation'
+rm "${replaced_module}"
+interrupt_replace_test
+cp -p "${built_module}" "${tmpdir}/dkms_test.ko"
+touch -d '1 day ago' "${tmpdir}/dkms_test.ko"
+mv "${tmpdir}/dkms_test.ko" "${replaced_module}"
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Running depmod... done.
+Module ${replaced_module} already installed at version 2.0, override by specifying --force
+
+Error! Installation aborted.
+EOF
+cmp "${built_module}" "${replaced_module}"
+
+echo 'Keeping a module that was copied over it at the same time'
+other_module="/var/lib/dkms/dkms_test/1.0/${KERNEL_VER}/${KERNEL_ARCH}/module/dkms_test.ko${mod_compression_ext}"
+rm "${replaced_module}"
+interrupt_replace_test
+touch -r "${replaced_module}" "${tmpdir}/mtime"
+cp "${other_module}" "${replaced_module}"
+touch -r "${tmpdir}/mtime" "${replaced_module}"
+echo 'another module' > "${archived_module}"
+echo "${replaced_module}" > "${archived_module}.origin"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Warning: Not restoring ${replaced_module}, as there is a different one now.
+The archived original module is left in ${archived_module}.old.old
+Running depmod... done.
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+cmp "${other_module}" "${replaced_module}"
+if [[ $(cat "${archived_module}.old.old") != 'another module' ]]; then
+    echo >&2 "Error: ${archived_module}.old was overwritten"
+    exit 1
+fi
+rm "${archived_module}.old.old"
+
+echo 'Keeping it if another DKMS package has put it back too late for the original one'
+interrupt_replace_test
+mv "${replaced_module}" "${tmpdir}/dkms_test.ko"
+echo 'another module' > "${replaced_module}"
+create_failing_command rm "*\\ ${archived_module}.origin"
+if PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null 2>&1; then
+    echo >&2 'Error: a failing rm was ignored'
+    exit 1
+fi
+rm "${tmpdir}/rm"
+mv "${tmpdir}/dkms_test.ko" "${replaced_module}"
+dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+cmp "${built_module}" "${replaced_module}"
+cmp "${other_module}" "${archived_module}.old.old"
+rm "${archived_module}.old.old"
+
+echo 'Keeping it with --force if an older version was interrupted'
+mv "${archived_module}.old" "${replaced_module}"
+interrupt_replace_test
+rm "${archived_module%/*}/.installing"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 --force << EOF
+Running depmod... done.
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Warning: Not restoring ${replaced_module}, as there is a different one now.
+The archived original module is left in ${archived_module}.old
+Running depmod... done.
+Found pre-existing ${replaced_module}, archiving for uninstallation
+Installing ${replaced_module}
+Running depmod... done.
+EOF
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting ${replaced_module}
+Restoring archived original module ${replaced_module}
+Running depmod... done.
+EOF
+cmp "${built_module}" "${replaced_module}"
+
+echo 'Keeping it if it is older than what that version has archived'
+mv "${archived_module}.old" "${replaced_module}"
+interrupt_replace_test
+rm "${archived_module%/*}/.installing"
+touch -d '1 day ago' "${replaced_module}"
+run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod... done.
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Warning: Not restoring ${replaced_module}, as there is a different one now.
+The archived original module is left in ${archived_module}.old
+Running depmod... done.
+Module ${replaced_module} already installed at version 2.0, override by specifying --force
+
+Error! Installation aborted.
+EOF
+cmp "${built_module}" "${replaced_module}"
+
+mv "${archived_module}.old" "${replaced_module}"
+depmod "${KERNEL_VER}"
+rm -r /var/lib/dkms/dkms_replace_test/original_module
+run_status_with_expected_output 'dkms_test' << EOF
+dkms_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+EOF
+
+echo 'Removing and unbuilding it while depmod fails'
+dkms install -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+create_failing_command depmod '*'
+PATH="${tmpdir}:${PATH}" run_with_expected_error 1 dkms remove -k "${KERNEL_VER}" -k "${KERNEL_VER}-other" -m dkms_replace_test -v 2.0 << EOF
+Module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting ${replaced_module}
+Restoring archived original module ${replaced_module}
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER}-other (${KERNEL_ARCH}). Skipping...
+Module dkms_replace_test/2.0 is not built for kernel ${KERNEL_VER}-other (${KERNEL_ARCH}). Skipping...
+
+EOF
+PATH="${tmpdir}:${PATH}" run_with_expected_error 1 dkms unbuild -k "${KERNEL_VER}" -k "${KERNEL_VER}-other" -m dkms_replace_test -v 2.0 << EOF
+Running depmod...(bad exit status: 1)
+Failed command:
+do_depmod ${KERNEL_VER}
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER}-other (${KERNEL_ARCH}). Skipping...
+Module dkms_replace_test/2.0 is not built for kernel ${KERNEL_VER}-other (${KERNEL_ARCH}). Skipping...
+EOF
+rm "${tmpdir}/depmod"
+run_status_with_expected_output 'dkms_replace_test' << EOF
+dkms_replace_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: built
+EOF
+run_with_expected_output dkms unbuild -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 << EOF
+Running depmod... done.
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+run_status_with_expected_output 'dkms_replace_test' << EOF
+dkms_replace_test/2.0: added
+EOF
+
 echo 'Running dkms autoinstall'
 run_with_expected_output dkms autoinstall -k "${KERNEL_VER}" << EOF
 ${SIGNING_PROLOGUE}
@@ -2612,6 +4354,44 @@ run_status_with_expected_output 'dkms_replace_test' << EOF
 EOF
 run_status_with_expected_output 'dkms_test' << EOF
 EOF
+
+echo 'Removing the kernel after an installation was interrupted'
+mkdir -p "${replaced_module%/*}"
+echo 'original module' > "${replaced_module}"
+dkms build -k "${KERNEL_VER}" -m dkms_replace_test -v 2.0 > /dev/null
+interrupt_replace_test
+create_failing_command mv "*\\ ${replaced_module}"
+PATH="${tmpdir}:${PATH}" run_with_expected_error 14 dkms kernel_prerm -k "${KERNEL_VER}" << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+mv: simulated error
+Warning: The original module is still in ${archived_module}
+
+Error! Cannot undo a previous install that is incomplete.
+Fix the cause shown above, then try again.
+Running depmod... done.
+
+Error! dkms kernel_prerm for kernel ${KERNEL_VER} (${KERNEL_ARCH}) failed for module(s) dkms_replace_test(6).
+EOF
+rm "${tmpdir}/mv"
+# This does not need the source of the module
+mv /usr/src/dkms_replace_test-2.0 "${tmpdir}/"
+run_with_expected_output dkms kernel_prerm -k "${KERNEL_VER}" << EOF
+Undoing an install of dkms_replace_test for kernel ${KERNEL_VER} (${KERNEL_ARCH}) that was interrupted.
+Restoring archived original module ${replaced_module}
+dkms: removing module dkms_replace_test/2.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH})
+Module dkms_replace_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+
+Running depmod... done.
+EOF
+mv "${tmpdir}/dkms_replace_test-2.0" /usr/src/
+if [[ $(< "${replaced_module}") != 'original module' || -e ${archived_module%/*} ]]; then
+    echo >&2 "Error: ${replaced_module} was not restored"
+    exit 1
+fi
+dkms remove -m dkms_replace_test -v 2.0 --all > /dev/null
+rm -r "${replaced_module%/*}"
+depmod "${KERNEL_VER}"
 
 remove_module_source_tree /usr/src/dkms_test-1.0 /usr/src/dkms_replace_test-2.0
 
@@ -2724,6 +4504,393 @@ echo 'Checking that the environment is clean again'
 check_no_dkms_test
 
 fi  # collisions tests
+
+if [[ ! $only || $only = partial ]]; then
+
+############################################################################
+echo '*** Testing uninstall of a partially installed package'
+############################################################################
+
+# dkms_partial_test has two modules. The kernel already has the first one, so
+# only the second one gets installed, and only that one may be removed later.
+
+kernel_module="/lib/modules/${KERNEL_VER}/kernel/extra/dkms_test.ko${mod_compression_ext}"
+
+echo 'Building the module that the kernel already has'
+run_with_expected_output dkms add test/dkms_test-1.0 << EOF
+Creating symlink /var/lib/dkms/dkms_test/1.0/source -> /usr/src/dkms_test-1.0
+EOF
+check_module_source_tree_created /usr/src/dkms_test-1.0
+set_signing_message "dkms_test" "1.0"
+run_with_expected_output dkms build -k "${KERNEL_VER}" -m dkms_test -v 1.0 << EOF
+${SIGNING_PROLOGUE}
+Building module(s)... done.${SIGNING_MESSAGE}
+EOF
+mkdir -p "${kernel_module%/*}"
+cp "/var/lib/dkms/dkms_test/1.0/${KERNEL_VER}/${KERNEL_ARCH}/module/dkms_test.ko${mod_compression_ext}" "${kernel_module}"
+run_with_expected_output dkms remove -k "${KERNEL_VER}" -m dkms_test -v 1.0 << EOF
+Module dkms_test/1.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+
+Deleting module dkms_test/1.0 completely from the DKMS tree.
+EOF
+remove_module_source_tree /usr/src/dkms_test-1.0
+
+echo 'Installing the partial test module'
+run_with_expected_output dkms add test/dkms_partial_test-1.0 << EOF
+Creating symlink /var/lib/dkms/dkms_partial_test/1.0/source -> /usr/src/dkms_partial_test-1.0
+EOF
+check_module_source_tree_created /usr/src/dkms_partial_test-1.0
+set_signing_message "dkms_partial_test" "1.0" "dkms_test"
+SIGNING_MESSAGE_1="${SIGNING_MESSAGE}"
+set_signing_message "dkms_partial_test" "1.0"
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+${SIGNING_PROLOGUE}
+Building module(s)... done.${SIGNING_MESSAGE_1}${SIGNING_MESSAGE}
+Module ${kernel_module} already installed at version 1.0, override by specifying --force
+Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_partial_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+check_installed_module_present dkms_partial_test
+
+echo 'Uninstalling the partial test module'
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module dkms_partial_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_partial_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+check_installed_module_absent dkms_partial_test
+if ! [[ -f ${kernel_module} ]]; then
+    echo >&2 "Error: ${kernel_module} was removed, but dkms did not install it"
+    exit 1
+fi
+
+echo 'Uninstalling a module that was replaced after it was installed'
+installed_module="/lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_partial_test.ko${mod_compression_ext}"
+# Without modinfo, dkms cannot tell which version that is
+for state in replaced unknown; do
+    run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module ${kernel_module} already installed at version 1.0, override by specifying --force
+Installing ${installed_module}
+Running depmod... done.
+EOF
+    cp "${kernel_module}" "${installed_module}"
+    [[ ${state} = replaced ]] || create_failing_command modinfo '*'
+    PATH="${tmpdir}:${PATH}" run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module dkms_partial_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Keeping ${installed_module}, as it cannot be identified as ours.
+Running depmod... done.
+EOF
+    if ! cmp "${kernel_module}" "${installed_module}"; then
+        echo >&2 "Error: a module was removed that is not the one installed by dkms (${state})"
+        exit 1
+    fi
+    rm -f "${installed_module}" "${tmpdir}/modinfo"
+done
+
+echo 'Uninstalling it after it was built again'
+# This is another build, which does not even have that module anymore
+dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+cp /usr/src/dkms_partial_test-1.0/dkms.conf "${tmpdir}/dkms.conf"
+sed -i '/\[1\]=/d' /usr/src/dkms_partial_test-1.0/dkms.conf
+dkms build --force -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null
+mv "${tmpdir}/dkms.conf" /usr/src/dkms_partial_test-1.0/dkms.conf
+dkms build --force -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+if [[ -e ${installed_module} || ! -e ${kernel_module} ]]; then
+    echo >&2 "Error: ${installed_module} was not removed, or ${kernel_module} was, but dkms did not install it"
+    exit 1
+fi
+
+echo 'Uninstalling a module that has another one next to it'
+# That one has the same version, but a different compression suffix. It may
+# belong to a package, no matter what has happened to the one from dkms.
+other_module="${installed_module%.ko*}.ko"
+other_compression=()
+case "${mod_compression_ext}" in
+    .gz)  other_compression=(gzip -dc) ;;
+    .xz)  other_compression=(xz -dc) ;;
+    .zst) other_compression=(zstd -dqc) ;;
+    *)    other_compression=(gzip -c); other_module+=".gz" ;;
+esac
+for state in installed replaced deleted recompressed; do
+    next_module="${other_module}"
+    dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+    if [[ ${state} = recompressed && ${next_module} = *.ko ]]; then
+        # Not the one that the modules of this kernel have
+        [[ ${mod_compression_ext} = .gz ]] && next_module+=".xz" || next_module+=".gz"
+    fi
+    "${other_compression[@]}" < "${installed_module}" > "${next_module}"
+    result="Module ${installed_module##*/} was not found within /lib/modules/${KERNEL_VER}/
+Warning: There is still ${next_module}, which was not installed by dkms_partial_test/1.0.
+It may be the one that gets loaded. If it is the same module, for example decompressed, delete it."
+    case "${state}" in
+        installed) result="Deleting ${installed_module}" ;;
+        replaced)
+            cp "${kernel_module}" "${installed_module}"
+            result="Keeping ${installed_module}, as it cannot be identified as ours.${result#*/"${KERNEL_VER}"/}"
+            ;;
+        *)         rm "${installed_module}" ;;
+    esac
+    run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module dkms_partial_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+${result}
+Running depmod... done.
+EOF
+    if ! [[ -f ${next_module} ]]; then
+        echo >&2 "Error: ${next_module} was removed, but dkms did not install it"
+        exit 1
+    fi
+    rm -f "${next_module}" "${installed_module}"
+done
+
+echo 'Repeating an uninstallation that has failed'
+built_module="/var/lib/dkms/dkms_partial_test/1.0/${KERNEL_VER}/${KERNEL_ARCH}/module/${installed_module##*/}"
+# Takes the arguments of create_failing_command
+failed_uninstall() {
+    create_failing_command "$@"
+    if PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1; then
+        echo >&2 'Error: the uninstallation did not fail'
+        exit 1
+    fi
+    rm "${tmpdir}/$1"
+}
+# Another DKMS package has archived our module, and puts it back before this gets
+# repeated. The result has to be the same as if it did not fail.
+archived_module="/var/lib/dkms/dkms_partial_test/original_module/${KERNEL_VER}/${KERNEL_ARCH}/${installed_module##*/}"
+for state in missing late original replaced; do
+    restored=""
+    if [[ ${state} != missing ]]; then
+        mkdir -p "${installed_module%/*}"
+        cp "${kernel_module}" "${installed_module}"
+        # If it has given up on the original one, there is only ours
+        [[ ${state} = late ]] || restored="
+Restoring archived original module ${installed_module}"
+    fi
+    dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+    mv "${installed_module}" "${tmpdir}/archived_module"
+    case "${state}" in
+        missing)  failed_uninstall rm '*/.installing' ;;
+        original) failed_uninstall mv "*\\ ${installed_module}" ;;
+        late|replaced)
+            echo 'not a module' > "${installed_module}"
+            if [[ ${state} = late ]]; then
+                failed_uninstall rm "*\\ ${archived_module}.origin"
+            else
+                failed_uninstall mv '*/.installing'
+            fi
+            ;;
+    esac
+    mkdir -p "${installed_module%/*}"
+    mv "${tmpdir}/archived_module" "${installed_module}"
+    run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module dkms_partial_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Finishing an uninstall that was interrupted.${restored}
+Running depmod... done.
+Module dkms_partial_test/1.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+    if [[ ${state} = late ]]; then
+        cmp "${built_module}" "${installed_module}"
+        cmp "${kernel_module}" "${archived_module}.old"
+        rm "${archived_module}.old"
+    fi
+done
+if ! cmp "${kernel_module}" "${installed_module}"; then
+    echo >&2 "Error: ${installed_module} was not restored"
+    exit 1
+fi
+# If there is still another module when nothing is left to repeat, give up on the
+# original one. If that gets interrupted, finish it.
+dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+echo 'not a module' > "${installed_module}"
+# shellcheck disable=SC2016
+failed_uninstall rm '*/dkms_partial_test/kernel-*' "$(command -v rm)"' "$@"; kill -KILL $PPID; exit 1'
+dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+if [[ $(cat "${installed_module}") != 'not a module' || $(ls -A "${archived_module%/*}") != "${installed_module##*/}.old" ]]; then
+    echo >&2 'Error: the uninstallation was not finished'
+    ls -A "${archived_module%/*}" >&2
+    exit 1
+fi
+cmp "${kernel_module}" "${archived_module}.old"
+rm "${installed_module}" "${archived_module}.old"
+# A module that is there again is not ours, even if it is the same. It can be the
+# original one, or the one from a package.
+for state in restored recorded unrecorded moved killed installed; do
+    mkdir -p "${installed_module%/*}"
+    [[ ${state} = installed ]] || cp "${built_module}" "${installed_module}"
+    dkms install --force -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+    # With ours still archived by another DKMS package
+    [[ ${state} != restored && ${state} != recorded && ${state} != killed ]] || rm "${installed_module}"
+    # Older versions did not write down what they installed
+    [[ ${state} != unrecorded && ${state} != moved ]] || rm "${built_module%/module/*}/.installed_modules"
+    # If they got interrupted, they had only put back the original module
+    [[ ${state} != moved ]] || mv "${archived_module}" "${installed_module}"
+    if [[ ${state} = killed ]]; then
+        # Before it could delete the note on where the original module was. Both
+        # are from the same second.
+        touch -d '2024-01-01 00:00:00.3' "${archived_module}"
+        touch -d '2024-01-01 00:00:00.6' "${archived_module}.origin"
+        # shellcheck disable=SC2016
+        failed_uninstall rm '*\ /var/*/original_module/*.origin' "$(command -v rm)"' "$1" "$2"; kill -KILL $PPID; exit 1'
+    elif [[ ${state} = recorded ]]; then
+        failed_uninstall head '*.origin'
+    elif [[ ${state} = moved ]]; then
+        # If it cannot find out whose module it is, it must not delete it
+        failed_uninstall find '*-name\ *.origin'
+        failed_uninstall head '*.origin'
+        # And then only dkms.conf tells what it has installed
+        mv /usr/src/dkms_partial_test-1.0/dkms.conf "${tmpdir}/"
+        run_with_expected_error 4 dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Running depmod... done.
+Module dkms_partial_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+
+Error! Could not locate dkms.conf file.
+File: /var/lib/dkms/dkms_partial_test/1.0/source/dkms.conf does not exist.
+EOF
+        mv "${tmpdir}/dkms.conf" /usr/src/dkms_partial_test-1.0/
+    fi
+    failed_uninstall rm '*/.installing'
+    [[ ${state} != installed ]] || { mkdir -p "${installed_module%/*}" && cp "${built_module}" "${installed_module}"; }
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null
+    if ! [[ -f ${installed_module} && -f ${kernel_module} ]]; then
+        echo >&2 "Error: ${installed_module} or ${kernel_module} was removed, but dkms did not install it"
+        exit 1
+    fi
+    rm "${installed_module}"
+done
+# If somebody has deleted the archived one, the module there is still ours
+mkdir -p "${installed_module%/*}"
+cp "${kernel_module}" "${installed_module}"
+dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+rm "${archived_module}"
+# But one that is not in the directory of this kernel is not
+cp "${built_module}" "${tmpdir}/"
+echo "- ${tmpdir}/${built_module##*/}" >> "${built_module%/module/*}/.installed_modules"
+create_localized_stat
+PATH="${tmpdir}:${PATH}" dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null
+rm "${tmpdir}/stat"
+if [[ -e ${installed_module} || ! -e ${tmpdir}/${built_module##*/} ]]; then
+    echo >&2 "Error: ${installed_module} was not deleted, or another file was"
+    exit 1
+fi
+rm "${tmpdir}/${built_module##*/}"
+# Archived by an older version, without writing down where it was
+export ADDON_MODULES_DIR="kernel/extra"
+older_module="${kernel_module%/*}/${built_module##*/}"
+cp "${built_module}" "${older_module}"
+dkms install --force -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+rm "/var/lib/dkms/dkms_partial_test/original_module/${KERNEL_VER}/${KERNEL_ARCH}/${older_module##*/}.origin"
+failed_uninstall rm '*/.installing'
+dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null
+if ! [[ -f ${older_module} ]]; then
+    echo >&2 "Error: ${older_module} was removed, but dkms did not install it"
+    exit 1
+fi
+rm "${older_module}"
+unset ADDON_MODULES_DIR
+
+# Where dkms installs to the location from dkms.conf, both modules have the
+# same path and only the record can tell whose module it is.
+if [[ $expected_dest_loc != kernel/extra ]]; then
+    echo 'Uninstalling a module installed by a dkms version that did not record it'
+    run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module ${kernel_module} already installed at version 1.0, override by specifying --force
+Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_partial_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+    rm "/var/lib/dkms/dkms_partial_test/1.0/${KERNEL_VER}/${KERNEL_ARCH}/.installed_modules"
+    "${other_compression[@]}" < "${installed_module}" > "${other_module}"
+    run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module dkms_partial_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Module dkms_test.ko${mod_compression_ext} was not found within /lib/modules/${KERNEL_VER}/
+Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_partial_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+    check_installed_module_absent dkms_partial_test
+    if ! [[ -f ${kernel_module} && -f ${other_module} ]]; then
+        echo >&2 "Error: ${kernel_module} or ${other_module} was removed, but dkms did not install it"
+        exit 1
+    fi
+    rm "${other_module}"
+
+    # A link to an identical module is not ours either
+    dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+    rm "${installed_module}" "${built_module%/module/*}/.installed_modules"
+    cp "${built_module}" "${tmpdir}/linked_module"
+    ln -s "${tmpdir}/linked_module" "${older_module}"
+    dkms uninstall -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null
+    if [[ ! -L ${older_module} ]]; then
+        echo >&2 "Error: ${older_module} was removed, but dkms did not install it"
+        exit 1
+    fi
+    rm "${older_module}" "${tmpdir}/linked_module"
+fi
+
+echo 'Upgrading it although dkms remove has failed'
+# If this happens in the prerm script of a package, dpkg goes on, and deletes the
+# source of the old version
+for state in recorded unrecorded; do
+    # Like above, only the record can tell whose module it is
+    [[ ${state} = recorded || $expected_dest_loc != kernel/extra ]] || continue
+    mkdir -p "${installed_module%/*}"
+    cp "${kernel_module}" "${installed_module}"
+    dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1
+    # Older versions did not write down what they installed
+    [[ ${state} = recorded ]] || rm "${built_module%/module/*}/.installed_modules"
+    create_failing_command mv "*\\ ${installed_module}"
+    if PATH="${tmpdir}:${PATH}" dkms remove -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 > /dev/null 2>&1; then
+        echo >&2 'Error: the removal did not fail'
+        exit 1
+    fi
+    rm "${tmpdir}/mv"
+    mv /usr/src/dkms_partial_test-1.0 /usr/src/dkms_partial_test-2.0
+    sed -i 's/"1.0"/"2.0"/' /usr/src/dkms_partial_test-2.0/{dkms.conf,dkms_partial_test.c}
+    dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 2.0 > /dev/null 2>&1
+    check_installed_module_present dkms_partial_test
+    dkms remove -k "${KERNEL_VER}" -m dkms_partial_test -v 2.0 > /dev/null
+    if ! cmp "${kernel_module}" "${installed_module}"; then
+        echo >&2 "Error: ${installed_module} was not restored"
+        exit 1
+    fi
+    rm "${installed_module}"
+    mv /usr/src/dkms_partial_test-2.0 /usr/src/dkms_partial_test-1.0
+    sed -i 's/"2.0"/"1.0"/' /usr/src/dkms_partial_test-1.0/{dkms.conf,dkms_partial_test.c}
+done
+
+echo 'Removing a module from dkms.conf after it was installed'
+run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module ${kernel_module} already installed at version 1.0, override by specifying --force
+Installing /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_partial_test.ko${mod_compression_ext}
+Running depmod... done.
+EOF
+sed -i '/\[1\]=/d' /usr/src/dkms_partial_test-1.0/dkms.conf
+run_with_expected_output dkms remove -k "${KERNEL_VER}" -m dkms_partial_test -v 1.0 << EOF
+Module dkms_partial_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+Deleting /lib/modules/${KERNEL_VER}/${expected_dest_loc}/dkms_partial_test.ko${mod_compression_ext}
+Running depmod... done.
+
+Deleting module dkms_partial_test/1.0 completely from the DKMS tree.
+EOF
+check_installed_module_absent dkms_partial_test
+if ! [[ -f ${kernel_module} ]]; then
+    echo >&2 "Error: ${kernel_module} was removed, but dkms did not install it"
+    exit 1
+fi
+
+echo 'Removing the module that the kernel already has'
+rm -f "${kernel_module}"
+depmod "${KERNEL_VER}"
+
+remove_module_source_tree /usr/src/dkms_partial_test-1.0
+
+echo 'Checking that the environment is clean again'
+check_no_dkms_test
+
+fi  # partial tests
 
 if [[ ! $only || $only = multiple ]]; then
 
@@ -3804,6 +5971,40 @@ run_status_with_expected_output 'dkms_multiver_test' << EOF
 dkms_multiver_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
 dkms_multiver_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: built
 EOF
+# Nothing is changed if dkms cannot note down that depmod has to run
+create_failing_command touch '*/depmod-pending-*'
+PATH="${tmpdir}:${PATH}" run_with_expected_error 6 dkms install -k "${KERNEL_VER}" -m dkms_multiver_test -v 2.0 << EOF
+Module dkms_multiver_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
+Before uninstall, this module version was ACTIVE on this kernel.
+touch: simulated error
+
+Error! Cannot write to /var/lib/dkms
+
+Error! Failed to uninstall dkms_multiver_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}).
+EOF
+rm "${tmpdir}/touch"
+run_status_with_expected_output 'dkms_multiver_test' << EOF
+dkms_multiver_test/1.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
+dkms_multiver_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: built
+EOF
+# If the upgrade is interrupted when the old version is gone, depmod still has to run
+active_link="/var/lib/dkms/dkms_multiver_test/kernel-${KERNEL_VER}-${KERNEL_ARCH}"
+create_failing_command mkdir '*/original_module/*' \
+    "[ ! -L ${active_link} ] || exec $(command -v mkdir) \"\$@\"; kill -KILL \$PPID; exit 1"
+if PATH="${tmpdir}:${PATH}" dkms install -k "${KERNEL_VER}" -m dkms_multiver_test -v 2.0 > /dev/null 2>&1; then
+    echo >&2 'Error: the upgrade was not interrupted'
+    exit 1
+fi
+rm "${tmpdir}/mkdir"
+run_with_expected_output dkms uninstall -k "${KERNEL_VER}" -m dkms_multiver_test -v 2.0 << EOF
+Running depmod... done.
+Module dkms_multiver_test/2.0 is not installed for kernel ${KERNEL_VER} (${KERNEL_ARCH}). Skipping...
+EOF
+if grep -q dkms_multiver_test "/lib/modules/${KERNEL_VER}/modules.dep"; then
+    echo >&2 'Error: depmod did not run after the upgrade was interrupted'
+    exit 1
+fi
+dkms install -k "${KERNEL_VER}" -m dkms_multiver_test -v 1.0 > /dev/null
 run_with_expected_output dkms install -k "${KERNEL_VER}" -m dkms_multiver_test -v 2.0 << EOF
 Module dkms_multiver_test/1.0 for kernel ${KERNEL_VER} (${KERNEL_ARCH}):
 Before uninstall, this module version was ACTIVE on this kernel.
@@ -4189,6 +6390,51 @@ dkms_nover_update_test/2.0, ${KERNEL_VER}, ${KERNEL_ARCH}: installed
 dkms_nover_update_test/3.0, ${KERNEL_VER}, ${KERNEL_ARCH}: built
 EOF
 fi
+
+echo 'Checking ownership of modules without version information'
+nover=dkms_nover_update_test
+nover_path="/lib/modules/${KERNEL_VER}/${expected_dest_loc}/${nover}.ko${mod_compression_ext}"
+first="/var/lib/dkms/${nover}/1.0/${KERNEL_VER}/${KERNEL_ARCH}/module/${nover}.ko${mod_compression_ext}"
+if cmp -s "${first}" "${MODULE_PATH_2}"; then
+    echo >&2 'Error: the two test modules must differ'
+    exit 1
+fi
+cp "${first}" "${nover_path}"
+dkms uninstall -k "${KERNEL_VER}" "${nover}/2.0" > /dev/null
+if ! cmp "${first}" "${nover_path}"; then
+    echo >&2 'Error: uninstall removed the replacement module'
+    exit 1
+fi
+rm "${nover_path}"
+
+# An unchanged module installed before dkms started keeping records is still ours.
+dkms install -k "${KERNEL_VER}" "${nover}/2.0" > /dev/null
+rm "${MODULE_PATH_2%/module/*}/.installed_modules"
+dkms uninstall -k "${KERNEL_VER}" "${nover}/2.0" > /dev/null
+check_installed_module_absent "${nover}"
+
+# A second package can provide a different module with the same name.
+other="${nover}_other"
+mkdir "${tmpdir}/${other}"
+cp -a "test/${nover}/1.0/." "${tmpdir}/${other}/"
+sed -i "s/^PACKAGE_NAME=.*/PACKAGE_NAME=${other}/" "${tmpdir}/${other}/dkms.conf"
+dkms add "${tmpdir}/${other}" > /dev/null
+dkms install -k "${KERNEL_VER}" "${nover}/2.0" > /dev/null
+dkms install --force -k "${KERNEL_VER}" "${other}/1.0" > /dev/null
+other_path="/var/lib/dkms/${other}/1.0/${KERNEL_VER}/${KERNEL_ARCH}/module/${nover}.ko${mod_compression_ext}"
+dkms uninstall -k "${KERNEL_VER}" "${nover}/2.0" > /dev/null
+if ! cmp "${other_path}" "${nover_path}"; then
+    echo >&2 'Error: the second module was removed'
+    exit 1
+fi
+dkms remove -k "${KERNEL_VER}" "${other}/1.0" > /dev/null
+remove_module_source_tree "/usr/src/${other}-1.0"
+# Removing the second package can restore the first copy from its archive.
+if [[ -f ${nover_path} ]]; then
+    cmp "${MODULE_PATH_2}" "${nover_path}"
+    rm "${nover_path}"
+fi
+dkms install -k "${KERNEL_VER}" "${nover}/2.0" > /dev/null
 
 echo 'Removing the nover update test modules'
 run_with_expected_output dkms remove -k "${KERNEL_VER}" -m dkms_nover_update_test -v 3.0 << EOF

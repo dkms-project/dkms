@@ -170,6 +170,9 @@ Uninstalls an installed module/module\-version combo from the kernel/arch passed
 current kernel if the -k option was not passed. Use the
 .B \-\-all
 option in order to uninstall all instances for every kernel at once.
+If the installed file has changed, dkms compares its version and srcversion
+with the built module. If neither field is present, the files must be identical.
+Signing such a module after installation can therefore leave it in place.
 After uninstall completion, the driver will be left in the built state.
 To completely remove a driver, the remove action should be utilized.
 .PP
@@ -475,14 +478,19 @@ that kernel.
 If none are found, then during a later uninstall, your kernel will not have that module
 replaced.
 
+If there is another module in its place at that time, for example from an update of
+the kernel, that one is kept. The original module is then left in
+.I /var/lib/dkms/<module>/original_module
+as <file>.old.
+
 If more than one is found, then the first one located (by preference indicated
 above) will be considered the "original_module". As well, all copies of the same-named
 module will be removed from your kernel tree and placed into
-.I /var/lib/dkms/<module>/original_module/$kernelver/collisions
-so that they can be *manually* accessible later. DKMS will never actually do anything
-with the modules found underneath the
-.B /collisions
-directory, and they will be stored there until you manually delete them.
+.IR /var/lib/dkms/<module>/original_module/$kernelver/$arch/collisions .
+.B dkms
+will put these back as well. Only if a module was placed there by an old version that did
+not save its path in an .origin file next to it, it stays there until you manually delete
+it.
 .SH DKMS.CONF
 When performing an
 .BR add ,
