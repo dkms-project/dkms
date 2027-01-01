@@ -120,7 +120,7 @@ uninstall:
 	$(RM) -r $(DESTDIR)/usr/share/doc/dkms
 	$(RM) -r $(DESTDIR)/var/lib/dkms
 
-.PHONY = tarball
+.PHONY: all clean install install-redhat install-debian install-doc uninstall tarball
 
 TARBALL=$(BUILDDIR)/dist/$(RELEASE_STRING).tar.gz
 tarball: $(TARBALL)
