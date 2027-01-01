@@ -66,6 +66,7 @@
 # 8: read_conf_or_die(): Bad conf file.
 # 8: prepare_build(): The directory $source_dir does not appear to have module source located within it.
 # 9: add_source_tree(): ... must contain a dkms.conf file!
+# 9: add_source_tree(): Cannot replace ... with a directory inside it.
 # 9: make_tarball(): Missing write permissions for ...
 # 9: load_tarball(): Unable to install ... using rpm.
 # 10: add_source_tree(): Malformed dkms.conf file. Cannot load source tree.
@@ -3050,6 +3051,9 @@ check_rw_dkms_tree() {
 # beforehand.
 add_source_tree() {
     local from
+    local dest
+    local id
+    local dirs
     from=$(readlink -f "$1")
     if ! [[ $from && -f $from/dkms.conf ]]; then
         die 9 "$1 must contain a dkms.conf file!"
@@ -3062,24 +3066,29 @@ add_source_tree() {
     module="$PACKAGE_NAME"
     module_version="$PACKAGE_VERSION"
     check_module_name
-    if [[ $force && -d $source_tree/$module-$module_version ]]; then
+    dest="$source_tree/$module-$module_version"
+
+    # We are already installed, just return.
+    # Compare the directories, as one directory can have several names.
+    if [[ $from -ef $dest && ! -L $dest ]] ||
+        [[ $from -ef $dkms_tree/$module/$module_version/source ]] ||
+        [[ $from -ef $dkms_tree/$module/$module_version/build ]]; then
+        return
+    fi
+
+    if [[ $force && -d $dest ]]; then
+        # Do not remove the directory that we have to copy. Look for it
+        # by device and inode number, and stop if that fails.
+        if ! id=$(stat -c %d:%i "$from") ||
+            ! dirs=$(find "$dest" -type d -exec stat -c %d:%i {} +) ||
+            [[ $'\n'$dirs$'\n' = *$'\n'$id$'\n'* ]]; then
+            die 9 "Cannot replace $dest with a directory inside it." \
+                "Directory: $from"
+        fi
         echo >&2
         echo "Forcing install of $module/$module_version"
         rm -rf "${source_tree:?}/$module-$module_version"
     fi
-
-    # We are already installed, just return.
-    case $from in
-        "$source_tree/$module-$module_version")
-            return
-            ;;
-        "$dkms_tree/$module/$module_version/source")
-            return
-            ;;
-        "$dkms_tree/$module/$module_version/build")
-            return
-            ;;
-    esac
     mkdir -p "$source_tree/$module-$module_version"
     CP -fprT "$from/" "$source_tree/$module-$module_version"
 }

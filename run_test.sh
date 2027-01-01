@@ -574,6 +574,53 @@ EOF
 run_status_with_expected_output 'dkms_test' << EOF
 EOF
 
+echo 'Adding the test module by its own source directory with --force'
+run_with_expected_output dkms add --force /usr/src/dkms_test-1.0 << EOF
+Creating symlink /var/lib/dkms/dkms_test/1.0/source -> /usr/src/dkms_test-1.0
+EOF
+check_module_source_tree_created /usr/src/dkms_test-1.0
+
+echo 'Adding the test module by its build directory with --force (expected error)'
+cp -R test/dkms_test-1.0/. /var/lib/dkms/dkms_test/1.0/build
+run_with_expected_error 3 dkms add --force /var/lib/dkms/dkms_test/1.0/build << EOF
+
+Error! DKMS tree already contains: dkms_test/1.0
+You cannot add the same module/version combo more than once.
+EOF
+check_module_source_tree_created /usr/src/dkms_test-1.0
+
+echo 'Removing the test module'
+run_with_expected_output dkms remove --all -m dkms_test -v 1.0 << EOF
+Deleting module dkms_test/1.0 completely from the DKMS tree.
+EOF
+
+echo 'Adding the test module by a directory inside its source directory with --force (expected error)'
+cp -R test/dkms_test-1.0 '/usr/src/dkms_test-1.0/src{}-1'
+run_with_expected_error 9 dkms add --force '/usr/src/dkms_test-1.0/src{}-1' << EOF
+
+Error! Cannot replace /usr/src/dkms_test-1.0 with a directory inside it.
+Directory: /usr/src/dkms_test-1.0/src{}-1
+EOF
+diff -r test/dkms_test-1.0 '/usr/src/dkms_test-1.0/src{}-1'
+rm -r '/usr/src/dkms_test-1.0/src{}-1'
+diff -r test/dkms_test-1.0 /usr/src/dkms_test-1.0
+run_status_with_expected_output 'dkms_test' << EOF
+EOF
+
+echo 'Replacing the source directory of the test module with --force'
+echo old > /usr/src/dkms_test-1.0/old
+run_with_expected_output dkms add --force test/dkms_test-1.0 << EOF
+
+Forcing install of dkms_test/1.0
+Creating symlink /var/lib/dkms/dkms_test/1.0/source -> /usr/src/dkms_test-1.0
+EOF
+diff -r test/dkms_test-1.0 /usr/src/dkms_test-1.0
+
+echo 'Removing the test module'
+run_with_expected_output dkms remove --all -m dkms_test -v 1.0 << EOF
+Deleting module dkms_test/1.0 completely from the DKMS tree.
+EOF
+
 echo 'Adding the test module by version'
 run_with_expected_output dkms add -m dkms_test -v 1.0 << EOF
 Creating symlink /var/lib/dkms/dkms_test/1.0/source -> /usr/src/dkms_test-1.0
