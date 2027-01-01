@@ -750,6 +750,16 @@ EOF
 run_with_expected_output dkms post_transaction << EOF
 EOF
 
+echo 'Execute it for an empty line, but not for an empty file'
+# dkms remove writes an empty line if the module was not built for any kernel
+echo > /var/lib/dkms/post_transaction.pending
+run_with_expected_output dkms post_transaction << EOF
+Executing post-transaction command... done.
+EOF
+: > /var/lib/dkms/post_transaction.pending
+run_with_expected_output dkms post_transaction << EOF
+EOF
+
 rm /etc/dkms/framework.conf.d/dkms_test_framework.conf
 
 echo 'Uninstalling the test module'
