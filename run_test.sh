@@ -388,7 +388,8 @@ running_in_chroot() {
     if [[ "$(id -u)" = 0 ]]; then
         local init_rootdir_info
         local our_rootdir_info
-        init_rootdir_info="$(stat -L --format='%d %i' /proc/1/root)"
+        # Empty without /proc, which counts as a chroot
+        init_rootdir_info="$(stat -L --format='%d %i' /proc/1/root 2>/dev/null)"
         our_rootdir_info="$(stat -L --format='%d %i' /)"
         [[ "${init_rootdir_info}" != "${our_rootdir_info}" ]] && return 0
     fi
@@ -747,6 +748,16 @@ This is a test message as post transaction. Kernel version is ${KERNEL_VER}
 # elapsed time: <hh:mm:ss>
 ----------------------------------------------------------------
 EOF
+run_with_expected_output dkms post_transaction << EOF
+EOF
+
+echo 'Execute it for an empty line, but not for an empty file'
+# dkms remove writes an empty line if the module was not built for any kernel
+echo > /var/lib/dkms/post_transaction.pending
+run_with_expected_output dkms post_transaction << EOF
+Executing post-transaction command... done.
+EOF
+: > /var/lib/dkms/post_transaction.pending
 run_with_expected_output dkms post_transaction << EOF
 EOF
 

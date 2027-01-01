@@ -1233,7 +1233,8 @@ running_in_chroot() {
     if [[ "$(id -u)" = 0 ]]; then
         local init_rootdir_info
         local our_rootdir_info
-        init_rootdir_info="$(stat -L --format='%d %i' /proc/1/root)"
+        # Empty without /proc, which counts as a chroot
+        init_rootdir_info="$(stat -L --format='%d %i' /proc/1/root 2>/dev/null)"
         our_rootdir_info="$(stat -L --format='%d %i' /)"
         [[ "${init_rootdir_info}" != "${our_rootdir_info}" ]] && return 0
     fi
@@ -1583,7 +1584,7 @@ do_build()
     # Source build environment file if specified
     if [[ -n "$build_environment" && -f "$build_environment" ]]; then
         # shellcheck disable=SC1090
-        source <( (source "$build_environment" &>/dev/null; export -p) )
+        eval "$(source "$build_environment" &>/dev/null; export -p)"
     fi
 
     # Use the gcc-toolset of the kernel's compiler when it is not the default one
@@ -1603,7 +1604,7 @@ do_build()
         if [[ -n "$kernel_gcc_major" && "$kernel_gcc_major" != "$system_gcc_major" &&
               -x "$toolset_gcc" && -f "$toolset_enable" ]]; then
             # shellcheck disable=SC1090
-            source <( (source "$toolset_enable" &>/dev/null; export -p) )
+            eval "$(source "$toolset_enable" &>/dev/null; export -p)"
         fi
     fi
 
@@ -1957,7 +1958,9 @@ do_install()
         local module_count
         local original_copy
         m=${dest_module_name[$count]}
-        readarray -t installed_modules < <(find_module "$lib_tree" "$m")
+        readarray -t installed_modules <<< "$(find_module "$lib_tree" "$m")"
+        # There is one empty element if nothing was found
+        [[ ${installed_modules[0]} ]] || installed_modules=()
         module_count=${#installed_modules[@]}
         original_copy=$(compressed_or_uncompressed "$original_module_backup_dir" "$m")
         if [[ -L $active_link && $original_copy ]]; then
@@ -3799,10 +3802,13 @@ execute_pending_post_transaction() {
     local pending="$dkms_tree/post_transaction.pending"
     local last=''
     local k
+    local sorted
     local -a kernels
 
     [[ -f $pending ]] || return 0
-    mapfile -t kernels < <(sort -u "$pending")
+    sorted=$(sort -u "$pending") || return 1
+    # A line can be empty, as dkms remove does not need a kernel
+    [[ ! -s $pending ]] || mapfile -t kernels <<< "$sorted"
     rm -f "$pending"
 
     : > "$dkms_tree/post_transaction.log"
