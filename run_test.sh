@@ -388,7 +388,8 @@ running_in_chroot() {
     if [[ "$(id -u)" = 0 ]]; then
         local init_rootdir_info
         local our_rootdir_info
-        init_rootdir_info="$(stat -L --format='%d %i' /proc/1/root)"
+        # Empty without /proc, which counts as a chroot
+        init_rootdir_info="$(stat -L --format='%d %i' /proc/1/root 2>/dev/null)"
         our_rootdir_info="$(stat -L --format='%d %i' /)"
         [[ "${init_rootdir_info}" != "${our_rootdir_info}" ]] && return 0
     fi
